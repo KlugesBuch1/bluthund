@@ -1,0 +1,27 @@
+/// Draws one page of an image of a volume, for looking at it: bluthund-look IMAGE PAGE WORDS light|dark DOWN --headless-render OUT.png --frames 20
+namespace bluthund.window.look
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    provide { ui.WindowHost, bluthund.DiskWindows, bluthund.DiskLinux, std.tasks.PoolTasks } {
+        let s = bluthund.window.App { drive: "C:", light: args[3] == "light" }
+        let turn: u64 = 0
+        if args[1] != "wait" {
+            let read = try { bluthund.Index.load(args[0])?.0 } catch { bluthund.Bad { .. } => return 1 }
+            s.take(move read)
+        }
+        let r = ui.app.Runner.open<ui.app.Main, bluthund.window.Msg>()
+        while r.next(mut s, bluthund.window.shell, { _, s, mut v => bluthund.window.draw(s, mut v) }, bluthund.window.on) {
+            // Without a screen some keys are pressed first, see `--headless-render`.
+            bluthund.window.follow(mut s, mut r)
+            turn += 1
+            if turn == 12 {
+                r.send(mut s, ui.app.MAIN, .Query(args[2].clone()), bluthund.window.on)
+                if args[1] == "disk" { r.send(mut s, ui.app.MAIN, .Tab(1), bluthund.window.on) }
+                for _ in 0..(std.text.parse_u64(args[4]) ?? 0) { r.send(mut s, ui.app.MAIN, .Move(true), bluthund.window.on) }
+            }
+        }
+        r.close()
+    }
+    0
+}
