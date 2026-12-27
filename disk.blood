@@ -1,0 +1,59 @@
+/// Reads a volume or an image of one. `std.sys.Fs` can't: on Windows it asks an opened file what it is, and a volume doesn't answer.
+namespace bluthund
+
+@target(os: "windows")
+pub shareable extern service DiskWindows {
+    fn open(@ptr path: [u16], flags: i32) -> i32 fails { std.os.Errno } = "_wopen"
+    fn seek(fd: i32, at: i64, from: i32) -> i64 fails { std.os.Errno } = "_lseeki64"
+    fn read(fd: i32, @ptr mut into: [u8], len: u32) -> i32 fails { std.os.Errno } = "_read"
+    fn close(fd: i32) -> i32 = "_close"
+}
+@target(os: "linux")
+pub shareable extern service DiskLinux {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn read(fd: i32, @ptr mut into: [u8], len: u64, at: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+pub fn disk_open(path: str) -> i32 needs { DiskWindows, DiskLinux } fails { Bad } {
+    try {
+        if std.os.target() is .Windows {
+            // _O_BINARY | _O_NOINHERIT
+            DiskWindows.open(std.sys.utf8_to_utf16_nul(path), 0x8080)?
+        } else {
+            provide { std.mem.Arena } { DiskLinux.open(std.ffi.CStr.from_str(path)?, 0x80000)? }
+        }
+    } catch {
+        std.os.Errno { code } => {
+            // The same numbers on both.
+            let why = match code {
+                2 => "it doesn't exist",
+                13 => "access denied. Start bluthund as administrator",
+                n => "error $n",
+            }
+            fail Bad { why: "can't open $path: $why" }
+        }
+        std.Malformed { .. } => fail Bad { why: "that is no path" }
+    }
+}
+
+pub fn disk_close(fd: i32) needs { DiskWindows, DiskLinux } {
+    let _ = if std.os.target() is .Windows { DiskWindows.close(fd) } else { DiskLinux.close(fd) }
+}
+
+/// Fills `into` with what lies at `at`. Windows wants both `at` and the length in whole sectors of the volume.
+pub fn disk_read(fd: i32, at: u64, mut into: [u8]) needs { DiskWindows, DiskLinux } fails { Bad } {
+    let done: u64 = 0
+    while done < into.len {
+        let left = into.len - done
+        let n: i64 = try {
+            let from = (at + done).to_i64()
+            if std.os.target() is .Windows {
+                let _ = DiskWindows.seek(fd, from, 0)?
+                DiskWindows.read(fd, mut into[done..], left.to_u32())?.to_i64()
+            } else { DiskLinux.read(fd, mut into[done..], left, from)? }
+        } catch { std.os.Errno { code } => fail Bad { why: "can't read the volume at ${at + done}, error $code" } }
+        if n <= 0 { fail Bad { why: "the volume ends too early" } }
+        done += n.to_u64()
+    }
+}
