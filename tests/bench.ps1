@@ -16,16 +16,20 @@ $kind = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object DeviceId -
 Say "disk: $($disk.FriendlyName), $($kind.MediaType), $($disk.BusType)"
 
 # The summary goes to the error output when the hits go elsewhere.
-foreach ($words in 'invoice', '.dll', 'e') {
-    foreach ($i in 1..10) {
-        $time = Measure-Command { cmd /c ".\bluthund.exe C: $words >nul 2>$tmp" }
+function Bench($name, $options, $times) {
+    foreach ($i in 1..$times) {
+        $time = Measure-Command { cmd /c ".\bluthund.exe $options >nul 2>$tmp" }
         $line = (Get-Content -LiteralPath $tmp -Encoding UTF8 | Where-Object { $_ }) -join ' '
-        Say "bluthund '$words' $i : $([math]::Round($time.TotalMilliseconds)) ms in all. $line"
+        Say "$name $i : $([math]::Round($time.TotalMilliseconds)) ms in all. $line"
     }
 }
+Bench 'first start' '--again C: invoice' 10
+Bench 'later start' 'C: invoice' 10
+Bench "'.dll'" 'C: .dll' 10
+Bench "'e'" 'C: e' 10
 foreach ($i in 1..5) {
     $last = .\bluthund.exe C: | Select-Object -Last 1
-    Say "bluthund folders $i : $last"
+    Say "folders $i : $last"
 }
 foreach ($i in 1..3) {
     Write-Host 'dir is slow, please wait ...'
