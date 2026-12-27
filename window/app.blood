@@ -97,7 +97,11 @@ pub fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.follow = true
             cmds.focus(field_id())
         }
-        .Pick(row) => s.picked = row
+        .Pick(row) => {
+            s.picked = row
+            // The click took the keyboard away from the field.
+            if s.tab == 0 { cmds.focus(field_id()) }
+        }
         .Open(row) => if s.path_at(row) is .Some(p) { s.ask = .Some(.Open(p.clone())) }
         .Show(row) => if s.path_at(row) is .Some(p) { s.ask = .Some(.Show(p.clone())) }
         .Move(down) => {
@@ -222,10 +226,10 @@ fn search_page(s: App, look: Look, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(look.t.surface), border: .Some(look.t.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(14.0, 10.0) })
     let font = ui.Font.sized(18.0, ui.FACE_REGULAR)
     v.row("box", ui.Box { style: box }) { mut v =>
-        // The room around the text belongs to the field too.
-        v.on_input() { move event => if event.kind is .Down { .. } { ui.Reply.Send(Msg.Tab(0)) } else { ui.Reply.Pass } }
         v.field("field", "Search for a file", s.query, ui.FieldSpec { h: .Fixed(26.0), font: .Some(font), style: v.style(ui.Style { bg: .Some(look.t.surface), color: .Some(look.t.text) }) }, { move text => Msg.Query(move text) })
     }
+    // The room around the text belongs to the field too.
+    v.on_input() { move event => if event.kind is .Down { .. } { ui.Reply.Send(Msg.Tab(0)) } else { ui.Reply.Pass } }
     ui.kit.segments(mut v, "kinds", KIND_NAMES, s.kind, std.num.min(v.vp().w - 40.0, 560.0), look.theme, { n => Msg.Kind(n) })
     if !s.problem.is_empty() { return message(s.problem, look, mut v) }
     let .Some(x) = s.index else { return message("One moment, reading the names of all files …", look, mut v) }
@@ -282,13 +286,6 @@ fn row(s: App, i: u64, name: str, under: str, size: str, right: str, part: f32, 
     let end = v.style(ui.Style { color: .Some(look.t.muted), font: ui.Font { align: .Right, tabular_digits: true, ..look.small } })
     let room = v.vp().w - 40.0 - 24.0 - 80.0 - 120.0 - 3.0 * 12.0 - if picked { 190.0 } else { 0.0 }
     v.row_ix(i, ui.Box { h: .Fixed(ROW), align: .Center, gap: 12.0, style }) { mut v =>
-        v.on_input() { move event =>
-            match event.kind {
-                .Down { button: .Left, clicks } => ui.Reply.Send(if clicks < 2 { Msg.Pick(i) } else if s.tab == 0 { Msg.Open(i) } else { Msg.Into(i) })
-                .Down { button: .Right, .. } => ui.Reply.Send(Msg.Show(i))
-                _ => ui.Reply.Pass
-            }
-        }
         v.col("text", ui.Box { gap: 3.0 }) { mut v =>
             v.text("name", fit(mut v, name, room, look.bold, false), v.style(ui.Style { font: look.bold }))
             if part < 0.0 { v.text("under", fit(mut v, under, room, look.small, true), muted) } else {
@@ -304,5 +301,13 @@ fn row(s: App, i: u64, name: str, under: str, size: str, right: str, part: f32, 
         }
         v.text_box("size", size, .Fixed(80.0), .Hug, end)
         v.text_box("right", right, .Fixed(120.0), .Hug, end)
+    }
+    // Only after the row is closed: inside it, the handler is ignored.
+    v.on_input() { move event =>
+        match event.kind {
+            .Down { button: .Left, clicks } => ui.Reply.Send(if clicks < 2 { Msg.Pick(i) } else if s.tab == 0 { Msg.Open(i) } else { Msg.Into(i) })
+            .Down { button: .Right, .. } => ui.Reply.Send(Msg.Show(i))
+            _ => ui.Reply.Pass
+        }
     }
 }
