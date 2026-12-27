@@ -228,25 +228,30 @@ priv fn table(disk: u64, v: Volume) -> (Vec<Run>, u64) needs { DiskWindows, Disk
 
 const PIECE: u64 = 4 << 20
 
-/// Reads and takes apart the piece of the file table that begins at `at`.
-priv fn read_piece(path: str, v: Volume, runs: Vec<Run>, size: u64, at: u64) -> Part needs { DiskWindows, DiskLinux } fails { Bad } {
-    // Reads through the same handle would wait for each other.
-    let disk = disk_open(path, true)?
-    defer disk_close(disk)
-    let n = std.num.min(PIECE, size - at)
-    // Whole sectors again. The table is always given whole clusters.
-    let whole = (n + 4095) / 4096 * 4096
-    let room: Vec<u8> = Vec.filled(whole + 4096, 0)
+/// How many pieces are read at the same time. More made no difference on an NVMe drive.
+const LANES: u64 = 8
+
+/// Reads and takes apart pieces of the file table until none is left. `next` is the number of the next one.
+priv fn read_lane(disk: u64, v: Volume, runs: Vec<Run>, size: u64, next: Atomic<u64>) -> Vec<(u64, Part)> needs { DiskWindows, DiskLinux } fails { Bad } {
+    let out: Vec<(u64, Part)> = []
+    let room: Vec<u8> = Vec.filled(PIECE + 4096, 0)
     let start = sector_start(mut room)
-    read_runs(disk, runs, at, mut room[start..start + whole])?
-    let x = Part.new(size / v.record)
-    let i: u64 = 0
-    while i + v.record <= n {
-        let from = start + i
-        if repair(mut room[from..from + v.record]) { x.add_record(room.view_of()[from..from + v.record], (at + i) / v.record) }
-        i += v.record
+    loop {
+        let piece = next.fetch_add(1, .Relaxed)
+        let at = piece * PIECE
+        if at >= size { return out }
+        let n = std.num.min(PIECE, size - at)
+        // Whole sectors again. The table is always given whole clusters.
+        read_runs(disk, runs, at, mut room[start..start + (n + 4095) / 4096 * 4096])?
+        let x = Part.new(size / v.record)
+        let i: u64 = 0
+        while i + v.record <= n {
+            let from = start + i
+            if repair(mut room[from..from + v.record]) { x.add_record(room.view_of()[from..from + v.record], (at + i) / v.record) }
+            i += v.record
+        }
+        out.push((piece, move x))
     }
-    x
 }
 
 /// Reads the names, places and sizes of all files of the volume `path`. Also says how long the file table is.
@@ -261,14 +266,17 @@ pub fn Index.load(path: str) -> (Index, u64) needs { DiskWindows, DiskLinux, std
     if size < v.record { fail Bad { why: "the file table is empty" } }
     if size / v.record > 0xfffffff0 { fail Bad { why: "the file table is too long" } }
     read_runs(disk, runs, (size - 1) / 4096 * 4096, mut boot)?
-    let pieces: Vec<u64> = []
-    let at: u64 = 0
-    while at < size {
-        pieces.push(at)
-        at += PIECE
-    }
-    let done = std.tasks.par_map_dynamic(pieces, 1, { at => try read_piece(path, v, runs, size, at) })
+    // Reads through one handle wait for each other, so each lane has its own. Closing one waits for all reads of the volume, so
+    // that happens once, at the end.
+    let lanes: Vec<u64> = []
+    defer { for i in 0..lanes.len() { disk_close(lanes[i]) } }
+    for _ in 0..LANES { lanes.push(disk_open(path, true)?) }
+    let next = Atomic.new(0u64)
+    let done = std.tasks.par_map(lanes, { lane => try read_lane(lane, v, runs, size, next) })
+    let read: Vec<(u64, Part)> = []
+    for lane in move done { read.append_move(lane?) }
+    read.sort_by { a, b => a.0.cmp(b.0) }
     let parts: Vec<Part> = []
-    for part in move done { parts.push(part?) }
+    for piece in move read { parts.push(piece.1) }
     (Index.join(move parts, size / v.record), size)
 }
