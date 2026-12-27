@@ -18,23 +18,24 @@ bluthund C: .mp4 > list.txt all of them, as bytes, tab, path
 
 ## Speed
 
-Drive C: of a laptop with 1,975,990 names on it:
+Drive C: of a laptop with 1,976,276 names on it, whose file table has 1.8 GB:
 
-| | bluthund | `dir /s` |
-|---|---|---|
-| Find `invoice`, from start to end | 5.8 s | 33.8 s |
-| The same, first run | 8.6 s | 136.7 s |
+| Find `invoice` | Time |
+|---|---|
+| bluthund | 4.3 s |
+| `dir /s`, fastest run | 30.2 s |
+| `dir /s`, slowest run | 136.7 s |
 
-Both find the same number of files, 20. Nearly all of bluthund's time goes into reading the file table. What comes after that:
+Both find 20 files. Nearly all of bluthund's time goes into reading the file table, which that drive delivers in 3.5 s at best. What comes after that:
 
 | | Time |
 |---|---|
-| Search `invoice`, 20 hits | 6.7 ms |
+| Search `invoice`, 20 hits | 6.5 ms |
 | Search `.dll`, 75,315 hits | 6.6 ms |
 | Search `e`, 1,358,019 hits | 16.8 ms |
 | Add up the sizes of all folders | 44 ms |
 
-Medians of 10 runs, 5 for the folders and 3 for `dir`, on 27 December 2026. Intel i7-11800H, 16 GB RAM, WD SN540 NVMe SSD, Windows 11 Pro 26100, with other programs open. `tests/bench.cmd` measures it on your drive C:.
+Medians of 10 runs, 5 for the folders, and 6 runs of `dir`, on 27 December 2026. Intel i7-11800H, 16 GB RAM, WD SN540 NVMe SSD, Windows 11 Pro 26100. `tests/bench.cmd` measures it on your drive C:.
 
 ## Limits
 
