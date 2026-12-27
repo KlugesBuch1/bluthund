@@ -289,3 +289,18 @@ pub fn Index.newest(x: Index, hits: Vec<u32>, kind: Kind, most: u64) -> (Vec<u32
     for b in best { out.push(b.1) }
     (out, count)
 }
+
+/// The entries in a folder that take the most, by the sums in `totals`.
+pub fn Index.inside_of(x: Index, folder: u64, totals: Vec<u64>, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for entry in 0..x.folder.len() {
+        let file = x.file[entry].to_u64()
+        // A file with several names counts where its first one is, as in `totals`. The root is in itself.
+        if x.folder[entry].to_u64() == folder && file != folder && totals[file] > 0 && x.entry_of(file) == entry { out.push(entry.to_u32()) }
+    }
+    out.sort_by { a, b => totals[x.file[b.to_u64()].to_u64()].cmp(totals[x.file[a.to_u64()].to_u64()]) }
+    out.truncate(most)
+    out
+}
+pub fn Index.folder_of(x: Index, entry: u64) -> u64 { x.folder[entry].to_u64() }
+pub fn Index.has_name(x: Index, record: u64) -> bool { x.first[record] != 0 }
