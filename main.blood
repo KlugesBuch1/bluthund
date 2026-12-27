@@ -39,10 +39,10 @@ priv fn ms(from: u64, to: u64) -> str {
     "${tenths / 10}.${tenths % 10} ms"
 }
 
-priv fn run(args: Vec<str>) needs { DiskWindows, DiskLinux, std.sys.Stdio } fails { std.sys.IoError, Bad } {
+priv fn run(args: Vec<str>) needs { DiskWindows, DiskLinux, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, Bad } {
     let (volume, drive) = volume_of(args[0])
     let began = std.perf.now_ns()
-    let x = Index.load(volume)?
+    let (x, table) = Index.load(volume)?
     let loaded = std.perf.now_ns()
     let out = std.bytes.Bytes.new()
     if args.len() > 1 {
@@ -60,7 +60,7 @@ priv fn run(args: Vec<str>) needs { DiskWindows, DiskLinux, std.sys.Stdio } fail
         }
         if screen && hits.len() > MOST { out.push_str("... and ${hits.len() - MOST} more\n") }
         std.sys.Stdio.write_out(out.view_of())?
-        std.sys.Stdio.eprintln("\n${hits.len()} of ${x.entries()} names. Read in ${ms(began, loaded)}, searched in ${ms(searched, found)}.")
+        std.sys.Stdio.eprintln("\n${hits.len()} of ${x.entries()} names. Read ${amount(table)} in ${ms(began, loaded)}, searched in ${ms(searched, found)}.")
     } else {
         let totals = x.totals()
         let added = std.perf.now_ns()
@@ -68,7 +68,7 @@ priv fn run(args: Vec<str>) needs { DiskWindows, DiskLinux, std.sys.Stdio } fail
         for r in x.largest(totals, true, 20) { out.push_str(line(totals[r.to_u64()], x.path(x.entry_of(r.to_u64()), drive))) }
         out.push_str("\nLargest files\n")
         for r in x.largest(totals, false, 20) { out.push_str(line(totals[r.to_u64()], x.path(x.entry_of(r.to_u64()), drive))) }
-        out.push_str("\n${x.entries()} names. Read in ${ms(began, loaded)}, added up in ${ms(loaded, added)}.\n")
+        out.push_str("\n${x.entries()} names. Read ${amount(table)} in ${ms(began, loaded)}, added up in ${ms(loaded, added)}.\n")
         std.sys.Stdio.write_out(out.view_of())?
     }
 }
@@ -80,7 +80,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         return 2
     }
     try {
-        provide { DiskWindows, DiskLinux } { run(args)? }
+        provide { DiskWindows, DiskLinux, std.tasks.PoolTasks } { run(args)? }
         0
     } catch {
         Bad { why } => {

@@ -2,8 +2,7 @@
 namespace bluthund
 
 pub const ROOT: u64 = 5
-const IN_USE: u8 = 1
-const FOLDER: u8 = 2
+const FOLDER: u8 = 1
 
 /// An entry is one name of a file. A file with hard links has several.
 pub struct Index {
@@ -22,19 +21,67 @@ pub struct Index {
     first: Vec<u32>
 }
 
-pub fn Index.with_records(n: u64) -> Index fails { Bad } {
-    if n > 0xfffffff0 { fail Bad { why: "the file table is too long" } }
-    Index {
-        small: std.bytes.Bytes.with_capacity(n * 24)
-        shown: std.bytes.Bytes.with_capacity(n * 24)
-        starts: Vec.with_capacity(n)
-        file: Vec.with_capacity(n)
-        folder: Vec.with_capacity(n)
-        kind: Vec.filled(n, 0)
-        size: Vec.filled(n, 0)
-        taken: Vec.filled(n, 0)
-        first: Vec.filled(n, 0)
+/// What one record says about its file.
+@derive(Copy)
+pub struct Fact {
+    pub record: u32
+    pub kind: u8
+    pub size: u64
+    pub taken: u64
+}
+
+/// What a piece of the file table has in it. Pieces are read at the same time and joined in their order.
+pub struct Part {
+    /// How many records the whole table has.
+    records: u64
+    small: std.bytes.Bytes
+    shown: std.bytes.Bytes
+    starts: Vec<u64>
+    file: Vec<u32>
+    folder: Vec<u32>
+    facts: Vec<Fact>
+}
+pub fn Part.new(records: u64) -> Part {
+    Part { records, small: std.bytes.Bytes.new(), shown: std.bytes.Bytes.new(), starts: [], file: [], folder: [], facts: [] }
+}
+
+pub fn Index.join(move parts: Vec<Part>, records: u64) -> Index {
+    let names: u64 = 0
+    let bytes: u64 = 0
+    for p in parts {
+        names += p.starts.len()
+        bytes += p.small.len()
     }
+    let x = Index {
+        small: std.bytes.Bytes.with_capacity(bytes)
+        shown: std.bytes.Bytes.with_capacity(bytes)
+        starts: Vec.with_capacity(names)
+        file: Vec.with_capacity(names)
+        folder: Vec.with_capacity(names)
+        kind: Vec.filled(records, 0)
+        size: Vec.filled(records, 0)
+        taken: Vec.filled(records, 0)
+        first: Vec.filled(records, 0)
+    }
+    for p in move parts {
+        let before = x.small.len()
+        for start in p.starts { x.starts.push(before + start) }
+        for file in p.file {
+            x.file.push(file)
+            let at = file.to_u64()
+            if x.first[at] == 0 { x.first[at] = x.file.len().to_u32() }
+        }
+        x.folder.append_copy(p.folder)
+        x.small.push_bytes(p.small.view_of())
+        x.shown.push_bytes(p.shown.view_of())
+        for f in p.facts {
+            let at = f.record.to_u64()
+            x.kind[at] = x.kind[at] | f.kind
+            if f.size != 0 { x.size[at] = f.size }
+            x.taken[at] = x.taken[at].saturating_add(f.taken)
+        }
+    }
+    x
 }
 
 pub fn Index.records(x: Index) -> u64 { x.kind.len() }
@@ -42,13 +89,6 @@ pub fn Index.entries(x: Index) -> u64 { x.starts.len() }
 pub fn Index.is_folder(x: Index, record: u64) -> bool { x.kind[record] & FOLDER != 0 }
 pub fn Index.file_of(x: Index, entry: u64) -> u64 { x.file[entry].to_u64() }
 pub fn Index.size_of(x: Index, record: u64) -> u64 { x.size[record] }
-
-pub fn Index.mark(mut x: Index, record: u64, folder: bool) { x.kind[record] = IN_USE | if folder { FOLDER } else { 0 } }
-
-pub fn Index.add_size(mut x: Index, record: u64, size: u64, taken: u64) {
-    if size != 0 { x.size[record] = size }
-    x.taken[record] = x.taken[record].saturating_add(taken)
-}
 
 /// The small letter for a capital one.
 // shortcut: only Latin-1, Greek and Cyrillic, whose small letters are as long in UTF-8. Use the volume's $UpCase when others are missed.
@@ -73,13 +113,11 @@ priv fn push_letter(mut out: std.bytes.Bytes, c: u32) {
 }
 
 /// Adds a name, which is UTF-16 on the disk. Halves of a pair that stand alone become U+FFFD.
-pub fn Index.add_name(mut x: Index, record: u64, folder: u64, name: [u8]) {
-    let entry = x.starts.len()
-    if x.first[record] == 0 { x.first[record] = (entry + 1).to_u32() }
+pub fn Part.add_name(mut x: Part, record: u64, folder: u64, name: [u8]) {
     x.starts.push(x.small.len())
     x.file.push(record.to_u32())
     // A folder that can't exist, so that the path says so.
-    x.folder.push(if folder < x.kind.len() { folder.to_u32() } else { std.u32.MAX })
+    x.folder.push(if folder < x.records { folder.to_u32() } else { std.u32.MAX })
     let i: u64 = 0
     while i + 1 < name.len {
         let c = std.bytes.load_u16_le(name, i).to_u32()

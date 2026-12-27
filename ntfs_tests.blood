@@ -53,39 +53,49 @@ priv fn utf16(s: str) -> Vec<u8> {
     out
 }
 
+/// Behind a piece with nothing in it and another name, so that joining moves everything.
+priv fn joined(move x: Part) -> Index {
+    let before = Part.new(20)
+    before.add_name(19, ROOT, utf16("before"))
+    Index.join([Part.new(20), move before, move x], 20)
+}
+
 test "a search needs every word, in any order, and ignores capitals" {
-    let x = Index.with_records(20)?
-    x.mark(10, true)
+    let x = Part.new(20)
+    x.facts.push(Fact { record: 10, kind: FOLDER, size: 0, taken: 0 })
     x.add_name(10, ROOT, utf16("Fotos"))
     x.add_name(11, 10, utf16("ÄRGER in Wien.jpg"))
     x.add_name(12, 10, utf16("wien 😀.png"))
-    assert x.search("wien") == [1, 2]
-    assert x.search("jpg ärger") == [1]
-    assert x.search("😀") == [2]
+    let x = joined(move x)
+    assert x.search("wien") == [2, 3]
+    assert x.search("jpg ärger") == [2]
+    assert x.search("😀") == [3]
     assert x.search("fotos wien").is_empty()
     assert x.search(" ").is_empty()
-    assert x.path(1, "C:") == "C:\\Fotos\\ÄRGER in Wien.jpg"
+    assert x.path(2, "C:") == "C:\\Fotos\\ÄRGER in Wien.jpg"
 }
 
 test "folders have the sum of what is in them" {
-    let x = Index.with_records(20)?
-    x.mark(10, true)
-    x.mark(11, true)
+    let x = Part.new(20)
+    x.facts.push(Fact { record: 10, kind: FOLDER, size: 0, taken: 0 })
+    x.facts.push(Fact { record: 11, kind: FOLDER, size: 0, taken: 0 })
     x.add_name(10, ROOT, utf16("a"))
     x.add_name(11, 10, utf16("b"))
     x.add_name(12, 11, utf16("c"))
     x.add_name(12, 10, utf16("a second name for c"))
-    x.add_size(12, 5, 4096)
+    x.facts.push(Fact { record: 12, kind: 0, size: 5, taken: 4096 })
+    let x = joined(move x)
     let t = x.totals()
     assert t[10] == 4096 && t[11] == 4096 && t[12] == 4096
     assert x.largest(t, false, 9) == [12]
 }
 
 test "folders that contain each other come to an end" {
-    let x = Index.with_records(20)?
+    let x = Part.new(20)
     x.add_name(10, 11, utf16("a"))
     x.add_name(11, 10, utf16("b"))
-    x.add_size(10, 1, 1)
-    assert x.path(0, "C:").starts_with("C:\\?\\")
+    x.facts.push(Fact { record: 10, kind: 0, size: 1, taken: 1 })
+    let x = joined(move x)
+    assert x.path(1, "C:").starts_with("C:\\?\\")
     assert x.totals()[11] > 0
 }

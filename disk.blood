@@ -1,12 +1,16 @@
 /// Reads a volume or an image of one. `std.sys.Fs` can't: on Windows it asks an opened file what it is, and a volume doesn't answer.
 namespace bluthund
 
+@derive(Copy) @repr(transparent) pub struct Handle { priv raw: u64 }
+
 @target(os: "windows")
 pub shareable extern service DiskWindows {
-    fn open(@ptr path: [u16], flags: i32) -> i32 fails { std.os.Errno } = "_wopen"
-    fn seek(fd: i32, at: i64, from: i32) -> i64 fails { std.os.Errno } = "_lseeki64"
-    fn read(fd: i32, @ptr mut into: [u8], len: u32) -> i32 fails { std.os.Errno } = "_read"
-    fn close(fd: i32) -> i32 = "_close"
+    fn open(@ptr path: [u16], access: u32, share: u32, security: Option<Handle>, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW"
+    fn read(disk: Option<Handle>, @ptr mut into: [u8], len: u32, mut got: u32, mut place: std.sys.WinOverlapped) -> i32 = "ReadFile"
+    fn close(disk: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+    /// Copies nothing when `len` is 0 and says where `to` lies.
+    fn place_of(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
 }
 @target(os: "linux")
 pub shareable extern service DiskLinux {
@@ -15,45 +19,65 @@ pub shareable extern service DiskLinux {
     fn close(fd: i32) -> i32 = "close"
 }
 
-pub fn disk_open(path: str) -> i32 needs { DiskWindows, DiskLinux } fails { Bad } {
-    try {
-        if std.os.target() is .Windows {
-            // _O_BINARY | _O_NOINHERIT
-            DiskWindows.open(std.sys.utf8_to_utf16_nul(path), 0x8080)?
-        } else {
-            provide { std.mem.Arena } { DiskLinux.open(std.ffi.CStr.from_str(path)?, 0x80000)? }
+/// `direct` reads past the system's cache, which is faster for much data, and then `into` has to begin at `sector_start`.
+pub fn disk_open(path: str, direct: bool) -> u64 needs { DiskWindows, DiskLinux } fails { Bad } {
+    let code: u32 = 0
+    if std.os.target() is .Windows {
+        let wide = std.sys.utf8_to_utf16_nul(path)
+        // GENERIC_READ, everybody else may do everything, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING
+        let disk = DiskWindows.open(wide, 0x80000000, 7, .None, 3, if direct { 0x20000000 } else { 0 }, 0)
+        if disk != std.u64.MAX { return disk }
+        code = DiskWindows.last_error()
+    } else {
+        try {
+            provide { std.mem.Arena } { return DiskLinux.open(std.ffi.CStr.from_str(path)?, 0x80000)?.to_u64() }
+        } catch {
+            std.os.Errno { code: e } => { code = e.to_u32() }
+            std.Malformed { .. } => { code = 2 }
         }
-    } catch {
-        std.os.Errno { code } => {
-            // The same numbers on both.
-            let why = match code {
-                2 => "it doesn't exist",
-                13 => "access denied. Start bluthund as administrator",
-                n => "error $n",
-            }
-            fail Bad { why: "can't open $path: $why" }
-        }
-        std.Malformed { .. } => fail Bad { why: "that is no path" }
     }
+    // Access denied is 5 on Windows and 13 on Linux.
+    let why = match code {
+        2 | 3 => "it doesn't exist",
+        5 | 13 => "access denied. Start bluthund as administrator",
+        n => "error $n",
+    }
+    fail Bad { why: "can't open $path: $why" }
 }
 
-pub fn disk_close(fd: i32) needs { DiskWindows, DiskLinux } {
-    let _ = if std.os.target() is .Windows { DiskWindows.close(fd) } else { DiskLinux.close(fd) }
+pub fn disk_close(disk: u64) needs { DiskWindows, DiskLinux } {
+    let _ = if std.os.target() is .Windows { DiskWindows.close(disk) } else { DiskLinux.close(disk.to_i32()) }
+}
+
+/// Where in `b` the first whole sector of memory begins.
+pub fn sector_start(mut b: [u8]) -> u64 needs { DiskWindows } {
+    if std.os.target() is .Windows { (4096 - DiskWindows.place_of(mut b, 0, 0) % 4096) % 4096 } else { 0 }
 }
 
 /// Fills `into` with what lies at `at`. Windows wants both `at` and the length in whole sectors of the volume.
-pub fn disk_read(fd: i32, at: u64, mut into: [u8]) needs { DiskWindows, DiskLinux } fails { Bad } {
+pub fn disk_read(disk: u64, at: u64, mut into: [u8]) needs { DiskWindows, DiskLinux } fails { Bad } {
     let done: u64 = 0
     while done < into.len {
+        let from = at + done
         let left = into.len - done
-        let n: i64 = try {
-            let from = (at + done).to_i64()
-            if std.os.target() is .Windows {
-                let _ = DiskWindows.seek(fd, from, 0)?
-                DiskWindows.read(fd, mut into[done..], left.to_u32())?.to_i64()
-            } else { DiskLinux.read(fd, mut into[done..], left, from)? }
-        } catch { std.os.Errno { code } => fail Bad { why: "can't read the volume at ${at + done}, error $code" } }
-        if n <= 0 { fail Bad { why: "the volume ends too early" } }
-        done += n.to_u64()
+        let n: u64 = 0
+        let code: u32 = 0
+        if std.os.target() is .Windows {
+            let place = std.sys.WinOverlapped { internal: 0, internal_high: 0, offset_low: (from & 0xffffffff).to_u32(), offset_high: (from >> 32).to_u32(), h_event: 0 }
+            let got: u32 = 0
+            if DiskWindows.read(.Some(Handle { raw: disk }), mut into[done..], left.to_u32(), mut got, mut place) == 0 { code = DiskWindows.last_error() }
+            n = got.to_u64()
+        } else {
+            n = try { DiskLinux.read(disk.to_i32(), mut into[done..], left, from.to_i64())?.to_u64() } catch {
+                std.os.Errno { code: e } => {
+                    code = e.to_u32()
+                    0
+                }
+            }
+        }
+        // 38 is Windows' end of the file.
+        if code != 0 && code != 38 { fail Bad { why: "can't read the volume at $from, error $code" } }
+        if n == 0 { fail Bad { why: "the volume ends too early" } }
+        done += n
     }
 }
