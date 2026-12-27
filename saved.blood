@@ -1,0 +1,86 @@
+/// The list in a file, for the next start.
+namespace bluthund
+
+/// The number counts up when the format changes.
+const MARK: u64 = 0x31_44_4e_55_48_54_4c_42
+const HEAD: u64 = 72
+
+priv fn numbers(mut out: Vec<u8>, list: Vec<u64>) { for n in list { out.push_u64_le(n) } }
+priv fn small_numbers(mut out: Vec<u8>, list: Vec<u32>) { for n in list { out.push_u32_le(n) } }
+
+/// None when the list isn't worth it or can't be brought up to date later.
+pub fn Index.to_bytes(x: Index) -> Option<Vec<u8>> {
+    let .Some(since) = x.since else { return .None }
+    // shortcut: with too many dead entries the next start reads everything. Take them out here when that happens often.
+    if x.dead > x.starts.len() / 4 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(HEAD + x.starts.len() * 16 + x.records() * 29 + x.small.len() * 2)
+    // The place of the checksum.
+    for n in [MARK, 0, since.serial, since.journal, since.next, x.dead, x.starts.len(), x.records(), x.small.len()] { out.push_u64_le(n) }
+    numbers(mut out, x.starts)
+    small_numbers(mut out, x.file)
+    small_numbers(mut out, x.folder)
+    numbers(mut out, x.size)
+    numbers(mut out, x.taken)
+    numbers(mut out, x.changed)
+    small_numbers(mut out, x.first)
+    out.push_bytes(x.kind.view_of())
+    out.push_bytes(x.small.view_of())
+    out.push_bytes(x.shown.view_of())
+    let sum = std.hash.wyhash(out.view_of()[16..], 0)
+    out.put_u64_le(8, sum)
+    .Some(out)
+}
+
+priv fn take_numbers(b: [u8], mut at: u64, n: u64) -> Vec<u64> {
+    let from = at
+    at += n * 8
+    Vec.from_fn(n, { i => std.bytes.load_u64_le(b, from + i * 8) })
+}
+priv fn take_small(b: [u8], mut at: u64, n: u64) -> Vec<u32> {
+    let from = at
+    at += n * 4
+    Vec.from_fn(n, { i => std.bytes.load_u32_le(b, from + i * 4) })
+}
+
+/// None for anything but a whole list. The checksum says so, and then all numbers in it are right.
+pub fn Index.from_bytes(b: [u8]) -> Option<Index> {
+    if b.len < HEAD || u64_at(b, 0) != MARK { return .None }
+    let (names, records, bytes) = (u64_at(b, 48), u64_at(b, 56), u64_at(b, 64))
+    if names > b.len || records > b.len || bytes > b.len { return .None }
+    if b.len != HEAD + names * 16 + records * 29 + bytes * 2 || std.hash.wyhash(b[16..], 0) != u64_at(b, 8) { return .None }
+    let at = HEAD
+    let starts = take_numbers(b, mut at, names)
+    let file = take_small(b, mut at, names)
+    let folder = take_small(b, mut at, names)
+    let size = take_numbers(b, mut at, records)
+    let taken = take_numbers(b, mut at, records)
+    let changed = take_numbers(b, mut at, records)
+    let first = take_small(b, mut at, records)
+    let kind = b[at..at + records].to_vec()
+    at += records
+    let small = std.bytes.Bytes.from_vec(b[at..at + bytes].to_vec())
+    let shown = std.bytes.Bytes.from_vec(b[at + bytes..].to_vec())
+    .Some(Index { small, shown, starts, file, folder, kind, size, taken, changed, first, dead: u64_at(b, 40), since: .Some(Since { serial: u64_at(b, 16), journal: u64_at(b, 24), next: u64_at(b, 32) }), unsaved: 0 })
+}
+
+priv fn list_file(serial: u64) -> Option<str> needs { DiskWindows } {
+    if lists_folder() is .Some(folder) { .Some("$folder\\$serial.list") } else { .None }
+}
+
+/// The saved list of the volume with this number.
+pub fn Index.saved(serial: u64) -> Option<Index> needs { DiskWindows, std.sys.Fs } {
+    let .Some(path) = list_file(serial) else { return .None }
+    let b = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    Index.from_bytes(b)
+}
+
+/// Saves the list for the next start, unless the saved one is nearly the same. When that fails, the next start reads everything.
+pub fn Index.save(x: Index) needs { DiskWindows, std.sys.Fs } {
+    // So many are looked at again faster than the list is written.
+    if x.unsaved < 5000 { return }
+    let .Some(since) = x.since else { return }
+    let .Some(path) = list_file(since.serial) else { return }
+    try {
+        if x.to_bytes() is .Some(b) { std.sys.Fs.write_atomic(path, b)? } else { std.sys.Fs.remove(path)? }
+    } catch { std.sys.IoError { .. } => {} }
+}

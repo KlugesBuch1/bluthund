@@ -3,6 +3,8 @@ namespace bluthund
 
 pub const ROOT: u64 = 5
 const FOLDER: u8 = 1
+/// The folder of an entry that belongs to no file any more.
+const GONE: u32 = 0xfffffffe
 
 /// An entry is one name of a file. A file with hard links has several.
 pub struct Index {
@@ -20,6 +22,12 @@ pub struct Index {
     changed: Vec<u64>
     /// The file's first entry plus one, or 0.
     first: Vec<u32>
+    /// How many entries belong to no file any more.
+    dead: u64
+    /// Up to where it is right, when the volume keeps a journal.
+    pub since: Option<Since>
+    /// How many records changed since it was saved.
+    unsaved: u64
 }
 
 /// What one record says about its file.
@@ -66,31 +74,70 @@ pub fn Index.join(move parts: Vec<Part>, records: u64) -> Index {
         taken: Vec.filled(records, 0)
         changed: Vec.filled(records, 0)
         first: Vec.filled(records, 0)
+        dead: 0
+        since: .None
+        unsaved: records
     }
-    for p in move parts {
-        let before = x.small.len()
-        for start in p.starts { x.starts.push(before + start) }
-        for file in p.file {
-            x.file.push(file)
-            let at = file.to_u64()
-            if x.first[at] == 0 { x.first[at] = x.file.len().to_u32() }
-        }
-        x.folder.append_copy(p.folder)
-        x.small.push_bytes(p.small.view_of())
-        x.shown.push_bytes(p.shown.view_of())
-        for f in p.facts {
-            let at = f.record.to_u64()
-            x.kind[at] = x.kind[at] | f.kind
-            if f.size != 0 { x.size[at] = f.size }
-            if f.changed != 0 { x.changed[at] = f.changed }
-            x.taken[at] = x.taken[at].saturating_add(f.taken)
-        }
-    }
+    for p in move parts { x.add(p) }
     x
 }
 
+priv fn Index.add(mut x: Index, p: Part) {
+    let before = x.small.len()
+    for start in p.starts { x.starts.push(before + start) }
+    for file in p.file {
+        x.file.push(file)
+        let at = file.to_u64()
+        if x.first[at] == 0 { x.first[at] = x.file.len().to_u32() }
+    }
+    x.folder.append_copy(p.folder)
+    x.small.push_bytes(p.small.view_of())
+    x.shown.push_bytes(p.shown.view_of())
+    for f in p.facts {
+        let at = f.record.to_u64()
+        x.kind[at] = x.kind[at] | f.kind
+        if f.size != 0 { x.size[at] = f.size }
+        if f.changed != 0 { x.changed[at] = f.changed }
+        x.taken[at] = x.taken[at].saturating_add(f.taken)
+    }
+}
+
+/// Replaces all that is known of the records in `changed` with what `now` says. The old names stay in memory, but as bytes
+/// that no search finds.
+pub fn Index.update(mut x: Index, changed: Vec<u64>, now: Part) {
+    x.unsaved = x.unsaved.saturating_add(changed.len())
+    // The table only grows.
+    while x.kind.len() < now.records {
+        x.kind.push(0)
+        x.size.push(0)
+        x.taken.push(0)
+        x.changed.push(0)
+        x.first.push(0)
+    }
+    let gone: Vec<bool> = Vec.filled(x.records(), false)
+    for record in changed {
+        if record >= x.records() { continue }
+        gone[record] = true
+        x.kind[record] = 0
+        x.size[record] = 0
+        x.taken[record] = 0
+        x.changed[record] = 0
+        x.first[record] = 0
+    }
+    // A file with several names can have them anywhere.
+    for entry in 0..x.file.len() {
+        if x.folder[entry] == GONE || !gone[x.file[entry].to_u64()] { continue }
+        x.file[entry] = 0
+        x.folder[entry] = GONE
+        x.dead += 1
+        let to = if entry + 1 < x.starts.len() { x.starts[entry + 1] } else { x.small.len() }
+        for i in x.starts[entry]..to - 1 { x.small.set(i, 1) }
+    }
+    x.add(now)
+}
+
 pub fn Index.records(x: Index) -> u64 { x.kind.len() }
-pub fn Index.entries(x: Index) -> u64 { x.starts.len() }
+pub fn Index.entries(x: Index) -> u64 { x.starts.len() - x.dead }
 pub fn Index.is_folder(x: Index, record: u64) -> bool { x.kind[record] & FOLDER != 0 }
 pub fn Index.file_of(x: Index, entry: u64) -> u64 { x.file[entry].to_u64() }
 pub fn Index.size_of(x: Index, record: u64) -> u64 { x.size[record] }

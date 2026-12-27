@@ -2,5 +2,5 @@ Package {
     name: "bluthund"
     version: "0.1.0"
     entry: "bluthund.main"
-    ffi: Ffi { symbols: ["CreateFileW", "ReadFile", "CloseHandle", "GetLastError", "memcpy", "open", "pread", "close"] }
+    ffi: Ffi { symbols: ["CreateFileW", "ReadFile", "CloseHandle", "GetLastError", "memcpy", "DeviceIoControl", "GetSystemWindowsDirectoryW", "CreateDirectoryW", "ConvertStringSecurityDescriptorToSecurityDescriptorW", "LocalFree", "open", "pread", "close"], windows: Link { libs: ["advapi32"] } }
 }

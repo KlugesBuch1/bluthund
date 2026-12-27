@@ -1,0 +1,99 @@
+namespace bluthund
+
+/// What the disk has: for each record its names with their folders, and its size. No names, no file.
+struct Pretend { names: Vec<Vec<(u64, str)>>, size: Vec<u64> }
+
+fn Pretend.part(p: Pretend, some: Vec<u64>) -> Part {
+    let x = Part.new(p.names.len())
+    for record in some {
+        if p.names[record].is_empty() { continue }
+        for (folder, name) in p.names[record] { x.add_name(record, folder, utf16(name)) }
+        x.facts.push(Fact { record: record.to_u32(), kind: if record % 5 == 0 { FOLDER } else { 0 }, size: p.size[record], taken: p.size[record], changed: 1000 + p.size[record] })
+    }
+    x
+}
+
+/// All that a list says, in an order that doesn't depend on how it was made.
+fn said(x: Index) -> Vec<str> {
+    let out: Vec<str> = []
+    let totals = x.totals()
+    for e in x.search("n") {
+        let r = x.file_of(e.to_u64())
+        out.push("${x.path(e.to_u64(), "")} $r ${x.size_of(r)} ${totals[r]} ${x.changed_of(r)} ${x.is_folder(r)}")
+    }
+    out.push("${x.entries()} ${totals[ROOT]}")
+    out.sort()
+    out
+}
+
+test "a list that was brought up to date is the same as a new one" {
+    let rng = std.rand.seeded(7)
+    let p = Pretend { names: Vec.filled(40, []), size: Vec.filled(40, 0) }
+    p.names[ROOT] = [(ROOT, ".")]
+    let x = Index.join([p.part([ROOT])], 40)
+    let count: u64 = 0
+    for turn in 0..400u64 {
+        let changed: Vec<u64> = []
+        for _ in 0..rng.below(6) {
+            // Sometimes the table gets longer.
+            if rng.below(20) == 0 {
+                p.names.push([])
+                p.size.push(0)
+            }
+            let r = 16 + rng.below(p.names.len() - 16)
+            let names: Vec<(u64, str)> = []
+            for k in 0..rng.below(4) { names.push((if rng.below(3) == 0 { ROOT } else { 20 + rng.below(4) * 5 }, "N$turn.$k ä")) }
+            p.names[r] = move names
+            p.size[r] = rng.below(9) * 100
+            if !changed.contains(r) { changed.push(r) }
+        }
+        x.update(changed, p.part(changed))
+        assert said(x) == said(Index.join([p.part([i for i in 0..p.names.len()])], p.names.len()))
+        x.since = .Some(Since { serial: 1, journal: 2, next: turn })
+        if x.to_bytes() is .Some(b) {
+            count += 1
+            let .Some(again) = Index.from_bytes(b) else { assert false; return }
+            assert again.since == x.since && said(again) == said(x)
+        }
+    }
+    assert count > 3
+}
+
+test "only a whole list is believed" {
+    let p = Part.new(30)
+    p.add_name(20, ROOT, utf16("a"))
+    let x = Index.join([move p], 30)
+    assert x.to_bytes() is .None
+    x.since = .Some(Since { serial: 1, journal: 2, next: 3 })
+    let b = x.to_bytes() ?? []
+    assert Index.from_bytes(b) is .Some(_)
+    for i in 0..b.len() {
+        let c = b.clone()
+        c[i] = c[i] ^ 1
+        assert Index.from_bytes(c) is .None
+        assert Index.from_bytes(b.view_of()[0..i]) is .None
+    }
+}
+
+test "the journal names files, and folders when something in them comes or goes" {
+    let b: Vec<u8> = Vec.filled(8 + 3 * 64, 0)
+    let all: [(u64, u64, u32); 3] = [(50 | (3 << 48), 40 | (1 << 48), 2), (51, 41, 0x100), (52, 42, 0x80000200)]
+    for i in 0..3u64 {
+        let at = 8 + i * 64
+        b.put_u32_le(at, 64)
+        b.put_u16_le(at + 4, 2)
+        b.put_u64_le(at + 8, all[i].0)
+        b.put_u64_le(at + 16, all[i].1)
+        b.put_u32_le(at + 40, all[i].2)
+    }
+    let out: Vec<u64> = []
+    changes_in(b, mut out)
+    assert out == [50, 51, 41, 52, 42]
+    // A length that leads nowhere.
+    b.put_u32_le(8, 0)
+    out = []
+    changes_in(b, mut out)
+    assert out.is_empty()
+    changes_in(b.view_of()[0..3], mut out)
+    assert out.is_empty()
+}

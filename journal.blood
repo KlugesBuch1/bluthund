@@ -1,0 +1,140 @@
+/// Windows writes down which files of a volume change. With that, a list from earlier is brought up to date in no time.
+namespace bluthund
+
+const QUERY_JOURNAL: u32 = 0x900f4
+const READ_JOURNAL: u32 = 0x900bb
+const FILE_RECORD: u32 = 0x90068
+/// Windows writes the file table some seconds after the journal. What the journal says of those seconds is looked at again.
+const LATE: u64 = 4 << 20
+/// Created, deleted, renamed or linked, which also changes the folder.
+const IN_FOLDER: u64 = 0x13300
+
+/// A place in the journal of a volume.
+@derive(Copy, Eq)
+pub struct Since {
+    pub serial: u64
+    pub journal: u64
+    pub next: u64
+}
+
+/// The journal: its number, its oldest place and its end. None when the volume has no journal.
+priv fn journal(disk: u64) -> Option<(u64, u64, u64)> needs { DiskWindows } {
+    let b: Vec<u8> = Vec.filled(80, 0)
+    let .Some(got) = disk_ask(disk, QUERY_JOURNAL, [], mut b) else { return .None }
+    if got < 24 { return .None }
+    .Some((u64_at(b, 0), u64_at(b, 8), u64_at(b, 16)))
+}
+
+/// Adds the files that a piece of the journal names.
+pub fn changes_in(b: [u8], mut out: Vec<u64>) {
+    let i: u64 = 8
+    while i + 60 <= b.len {
+        let len = u32_at(b, i)
+        if len < 60 || i + len > b.len { return }
+        if u16_at(b, i + 4) == 2 {
+            out.push(u64_at(b, i + 8) & RECORD_BITS)
+            if u32_at(b, i + 40) & IN_FOLDER != 0 { out.push(u64_at(b, i + 16) & RECORD_BITS) }
+        }
+        i += len
+    }
+}
+
+/// The files that changed from `since` to `end`, each once. None when the journal can't say it.
+priv fn changes(disk: u64, since: Since, end: u64) -> Option<Vec<u64>> needs { DiskWindows } {
+    let out: Vec<u64> = []
+    let room: Vec<u8> = Vec.filled(1 << 20, 0)
+    let at = since.next
+    while at < end {
+        let question: Vec<u8> = Vec.filled(40, 0)
+        question.put_u64_le(0, at)
+        question.put_u32_le(8, 0xffffffff)
+        question.put_u64_le(32, since.journal)
+        let .Some(got) = disk_ask(disk, READ_JOURNAL, question, mut room) else { return .None }
+        if got < 8 { return .None }
+        changes_in(room.view_of()[0..got], mut out)
+        let next = u64_at(room, 0)
+        if next <= at { break }
+        at = next
+    }
+    out.sort()
+    out.dedup()
+    .Some(out)
+}
+
+/// A record as Windows has it now, which can be newer than the one on the disk. Nothing when it is unused.
+priv fn record_now(disk: u64, v: Volume, number: u64) -> Vec<u8> needs { DiskWindows } {
+    let question: Vec<u8> = []
+    question.push_u64_le(number)
+    let answer: Vec<u8> = Vec.filled(v.record + 16, 0)
+    let .Some(got) = disk_ask(disk, FILE_RECORD, question, mut answer) else { return [] }
+    // For an unused one Windows answers with the next lower one.
+    if got < 12 + v.record || u64_at(answer, 0) & RECORD_BITS != number { return [] }
+    let r = answer.view_of()[12..12 + v.record].to_vec()
+    // Windows has already put back the ends of the sectors. If not, `repair` can.
+    let raw = r.clone()
+    if repair(mut raw) { return raw }
+    if r.view_of()[0..4] == b"FILE" { r } else { [] }
+}
+
+/// Brings the list up to date. How many files were looked at, or none when only reading everything again helps.
+pub fn Index.catch_up(mut x: Index, disk: u64) -> Option<u64> needs { DiskWindows, DiskLinux } {
+    let .Some(since) = x.since else { return .None }
+    let .Some((number, first, end)) = journal(disk) else { return .None }
+    if number != since.journal || since.next < first || since.next > end { return .None }
+    let v = try { read_volume(disk)? } catch { Bad { .. } => return .None }
+    if v.serial != since.serial { return .None }
+    let .Some(changed) = changes(disk, since, end) else { return .None }
+    let now = Part.new(x.records())
+    let found: Vec<(u64, Vec<u8>)> = []
+    for file in changed {
+        let r = record_now(disk, v, file)
+        if r.is_empty() { continue }
+        // New files make the table longer.
+        now.records = std.num.max(now.records, file + 1)
+        let more: Vec<u64> = []
+        let at = first_attribute(r)
+        while attribute(r, at) is .Some(a) {
+            at += a.len
+            if a.kind == STANDARD_LIST { more = others(content(disk, v, r, a, 1 << 20) catch { Bad { .. } => return .None }, file, false) }
+        }
+        found.push((file, move r))
+        for number in more { found.push((number, record_now(disk, v, number))) }
+    }
+    if now.records > 0xfffffff0 { return .None }
+    // Only now, when it is known how many records there are: folders behind the end would count as missing.
+    for (number, r) in found { if !r.is_empty() { now.add_record(r, number) } }
+    if !changed.is_empty() { x.update(changed, now) }
+    x.since = .Some(Since { next: end, ..since })
+    .Some(changed.len())
+}
+
+/// How a list was made.
+pub struct Reading {
+    /// Bytes of the file table, 0 for a saved list.
+    pub table: u64
+    /// Files that were looked at since the saved list was made.
+    pub changed: u64
+}
+
+/// The list of a volume: the saved one, brought up to date, or else a new one. `again` always makes a new one.
+pub fn Index.open(path: str, again: bool) -> (Index, Reading) needs { DiskWindows, DiskLinux, std.tasks.Tasks, std.sys.Fs } fails { Bad } {
+    let disk = disk_open(path, false)?
+    defer disk_close(disk)
+    if !again {
+        let serial = read_volume(disk)?.serial
+        match move Index.saved(serial) {
+            .Some(x) => if x.catch_up(disk) is .Some(changed) { return (move x, Reading { table: 0, changed }) }
+            .None => {}
+        }
+    }
+    let before = journal(disk)
+    let (x, table) = Index.load(path)?
+    let changed: u64 = 0
+    if before is .Some((number, first, end)) {
+        // Entries never cross 4096 bytes, so one begins at each multiple.
+        let next = std.num.max(first, end.saturating_sub(LATE) / 4096 * 4096)
+        x.since = .Some(Since { serial: read_volume(disk)?.serial, journal: number, next })
+        if x.catch_up(disk) is .Some(n) { changed = n } else { x.since = .None }
+    }
+    (move x, Reading { table, changed })
+}

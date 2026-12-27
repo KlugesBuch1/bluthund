@@ -44,7 +44,7 @@ test "a half-written record is left out" {
     assert r[510] == 0xaa && r[1022] == 0xbb
 }
 
-priv fn utf16(s: str) -> Vec<u8> {
+fn utf16(s: str) -> Vec<u8> {
     let out: Vec<u8> = []
     for u in std.utf16.utf8_to_utf16(s) {
         out.push((u & 255).to_u8())

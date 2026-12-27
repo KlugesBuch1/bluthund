@@ -11,6 +11,11 @@ pub shareable extern service DiskWindows {
     fn last_error() -> u32 = "GetLastError"
     /// Copies nothing when `len` is 0 and says where `to` lies.
     fn place_of(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    fn control(disk: Option<Handle>, code: u32, @ptr ask: [u8], ask_len: u32, @ptr mut answer: [u8], answer_len: u32, mut got: u32, later: u64) -> i32 = "DeviceIoControl"
+    fn windows_folder(@ptr mut out: [u16], len: u32) -> u32 = "GetSystemWindowsDirectoryW"
+    fn create_folder(@ptr path: [u16], @ptr security: [u64]) -> i32 = "CreateDirectoryW"
+    fn rights(@ptr text: [u16], version: u32, mut out: u64, len: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    fn free(memory: u64) -> u64 = "LocalFree"
 }
 @target(os: "linux")
 pub shareable extern service DiskLinux {
@@ -80,4 +85,31 @@ pub fn disk_read(disk: u64, at: u64, mut into: [u8]) needs { DiskWindows, DiskLi
         if n == 0 { fail Bad { why: "the volume ends too early" } }
         done += n
     }
+}
+
+/// Asks the file system something. How long the answer is, or none when it refuses.
+pub fn disk_ask(disk: u64, code: u32, question: [u8], mut answer: [u8]) -> Option<u64> needs { DiskWindows } {
+    if std.os.target() is .Windows {
+        let got: u32 = 0
+        if DiskWindows.control(.Some(Handle { raw: disk }), code, question, question.len.to_u32(), mut answer, answer.len.to_u32(), mut got, 0) != 0 { return .Some(got.to_u64()) }
+    }
+    .None
+}
+
+/// The folder for the saved lists. They have the names of everybody's files in them, and this program runs as administrator
+/// and believes them, so only administrators may read or change them. Nobody else can create something in Program Files.
+pub fn lists_folder() -> Option<str> needs { DiskWindows } {
+    if std.os.target() is .Windows {
+        let windows: Vec<u16> = Vec.filled(260, 0)
+        if DiskWindows.windows_folder(mut windows, 260) < 2 { return .None }
+        let path = "${std.text.from_scalar(windows[0].to_u32())}:\\Program Files\\Bluthund data"
+        // Owner: administrators. Rights: all for them and the system, for all that is created inside too, and nothing inherited.
+        let rights: u64 = 0
+        if DiskWindows.rights(std.sys.utf8_to_utf16_nul("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"), 1, mut rights, 0) == 0 { return .None }
+        // SECURITY_ATTRIBUTES: its length, the rights, no handle for children.
+        let _ = DiskWindows.create_folder(std.sys.utf8_to_utf16_nul(path), [24, rights, 0])
+        let _ = DiskWindows.free(rights)
+        return .Some(path)
+    }
+    .None
 }
