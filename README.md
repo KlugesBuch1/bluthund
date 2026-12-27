@@ -1,8 +1,8 @@
-# Bluthund
+<h1><img src="art/logo.svg" alt="bluthund" width="360"></h1>
 
 Finds any file on a Windows drive at once and shows what takes the space. Written in [Blood](https://blood-lang.org).
 
-![The search window with some school files](window/window.png)
+![Finding files and looking at what takes the space](art/demo.gif)
 
 It reads the file table (MFT) of an NTFS drive directly instead of walking through the folders. After the first start it only looks at what changed since, with the journal that Windows keeps of each drive.
 
@@ -48,7 +48,7 @@ Medians of 10 runs, 5 for the folders, and 9 runs of `dir`, on 27 December 2026.
 
 ## What it writes
 
-Only the saved list, in `C:\Program Files\Bluthund data`, about 100 bytes for each file. It has the names of all files in it, so only administrators can open it. Delete the folder whenever you like, then the next start reads everything again.
+Only the saved list, in `C:\Program Files\bluthund data`, about 100 bytes for each file. It has the names of all files in it, so only administrators can open it. Delete the folder whenever you like, then the next start reads everything again.
 
 ## Limits
 
