@@ -72,7 +72,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
 
 fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(980.0, 680.0), min: .Some(ui.app.Size.new(720.0, 420.0)) }
-    sh.window_with(ui.app.MAIN, "Bluthund", ui.app.WindowSpec { kind, theme: if s.light { .Light } else { .Dark }, capacity: 2048 })
+    sh.window_with(ui.app.MAIN, "bluthund", ui.app.WindowSpec { kind, theme: if s.light { .Light } else { .Dark }, capacity: 2048 })
     if s.reading { sh.every("reading", std.time.millis(100), .Tick) }
 }
 

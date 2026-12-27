@@ -102,7 +102,7 @@ pub fn lists_folder() -> Option<str> needs { DiskWindows } {
     if std.os.target() is .Windows {
         let windows: Vec<u16> = Vec.filled(260, 0)
         if DiskWindows.windows_folder(mut windows, 260) < 2 { return .None }
-        let path = "${std.text.from_scalar(windows[0].to_u32())}:\\Program Files\\Bluthund data"
+        let path = "${std.text.from_scalar(windows[0].to_u32())}:\\Program Files\\bluthund data"
         // Owner: administrators. Rights: all for them and the system, for all that is created inside too, and nothing inherited.
         let rights: u64 = 0
         if DiskWindows.rights(std.sys.utf8_to_utf16_nul("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"), 1, mut rights, 0) == 0 { return .None }
