@@ -1,0 +1,93 @@
+namespace bluthund
+
+const HELP: str = """
+bluthund DRIVE          the largest folders and files, like: bluthund C:
+bluthund DRIVE WORDS    the files whose names have all the words, like: bluthund C: invoice pdf
+                        Into a file or another program: all of them, as bytes, tab, path
+Run it as administrator, since only administrators may read a drive's file table.
+"""
+const MOST: u64 = 40
+
+/// How the system calls the volume, and what to write in front of its paths. Anything but a drive letter is an image of a volume.
+pub fn volume_of(text: str) -> (str, str) {
+    let letter = if (text.len() == 2 && text.ends_with(":")) || (text.len() == 3 && text.ends_with(":\\")) { text.byte(0) } else { 0 }
+    if (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') {
+        let drive = std.text.ascii_upper_str(text)[0..1].clone()
+        return ("\\\\.\\$drive:", "$drive:")
+    }
+    (text.clone(), "")
+}
+
+pub fn amount(bytes: u64) -> str {
+    let units = ["B", "KB", "MB", "GB", "TB", "PB"]
+    let unit: u64 = 0
+    // A damaged volume can claim any number.
+    let rest = std.num.min(bytes, 1 << 60) * 10
+    while rest >= 10240 && unit < 5 {
+        rest = rest / 1024
+        unit += 1
+    }
+    if unit == 0 { "$bytes B" } else { "${rest / 10}.${rest % 10} ${units[unit]}" }
+}
+priv fn line(size: u64, path: str) -> str {
+    let text = amount(size)
+    while text.len() < 10 { text = " $text" }
+    "$text  $path\n"
+}
+priv fn ms(from: u64, to: u64) -> str {
+    let tenths = (to - from) / 100_000
+    "${tenths / 10}.${tenths % 10} ms"
+}
+
+priv fn run(args: Vec<str>) needs { DiskWindows, DiskLinux, std.sys.Stdio } fails { std.sys.IoError, Bad } {
+    let (volume, drive) = volume_of(args[0])
+    let began = std.perf.now_ns()
+    let x = Index.load(volume)?
+    let loaded = std.perf.now_ns()
+    let out = std.bytes.Bytes.new()
+    if args.len() > 1 {
+        let words = std.text.join(args.slice(1, args.len()), " ")
+        let searched = std.perf.now_ns()
+        let hits = x.search(words)
+        let found = std.perf.now_ns()
+        // For another program or a file: all of them, with their size in bytes.
+        let screen = std.sys.Stdio.is_tty(1)
+        for i in 0..if screen { std.num.min(hits.len(), MOST) } else { hits.len() } {
+            let entry = hits[i].to_u64()
+            let size = x.size_of(x.file_of(entry))
+            let path = x.path(entry, drive)
+            out.push_str(if screen { line(size, path) } else { "$size\t$path\n" })
+        }
+        if screen && hits.len() > MOST { out.push_str("... and ${hits.len() - MOST} more\n") }
+        std.sys.Stdio.write_out(out.view_of())?
+        std.sys.Stdio.eprintln("\n${hits.len()} of ${x.entries()} names. Read in ${ms(began, loaded)}, searched in ${ms(searched, found)}.")
+    } else {
+        let totals = x.totals()
+        let added = std.perf.now_ns()
+        out.push_str("Largest folders, with everything in them\n")
+        for r in x.largest(totals, true, 20) { out.push_str(line(totals[r.to_u64()], x.path(x.entry_of(r.to_u64()), drive))) }
+        out.push_str("\nLargest files\n")
+        for r in x.largest(totals, false, 20) { out.push_str(line(totals[r.to_u64()], x.path(x.entry_of(r.to_u64()), drive))) }
+        out.push_str("\n${x.entries()} names. Read in ${ms(began, loaded)}, added up in ${ms(loaded, added)}.\n")
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    try {
+        provide { DiskWindows, DiskLinux } { run(args)? }
+        0
+    } catch {
+        Bad { why } => {
+            std.sys.Stdio.eprintln("bluthund: $why")
+            1
+        }
+        // Whoever reads the output has gone.
+        std.sys.IoError { .. } => 1
+    }
+}

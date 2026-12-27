@@ -1,0 +1,12 @@
+namespace bluthund
+
+test "only a drive letter is a drive" {
+    assert volume_of("c:") == ("\\\\.\\C:", "C:")
+    assert volume_of("D:\\") == ("\\\\.\\D:", "D:")
+    assert volume_of("ä:").1 == ""
+    assert volume_of("c.img") == ("c.img", "")
+}
+
+test "amounts" {
+    assert amount(0) == "0 B" && amount(1023) == "1023 B" && amount(1536) == "1.5 KB" && amount(5 << 40) == "5.0 TB"
+}
