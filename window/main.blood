@@ -1,11 +1,11 @@
 /// The window. Reads the drive on a thread of its own, so that the window answers meanwhile.
 namespace bluthund.window
 
-/// Reads the volume each time somebody asks, until nobody can any more.
-fn reader(volume: str, asked: std.sync.Channel<bool>, read: std.sync.Channel<Result<bluthund.Index, bluthund.Bad>>) needs { bluthund.DiskWindows, bluthund.DiskLinux, std.tasks.Tasks } {
+/// Reads the volume each time somebody asks, all of it when they ask for `true`, until nobody can any more.
+fn reader(volume: str, asked: std.sync.Channel<bool>, read: std.sync.Channel<Result<bluthund.Index, bluthund.Bad>>) needs { bluthund.DiskWindows, bluthund.DiskLinux, std.tasks.Tasks, std.sys.Fs } {
     loop {
-        let _ = try { asked.recv()? } catch { _ => return }
-        let done = try { bluthund.Index.load(volume)?.0 } catch { bluthund.Bad { why } => {
+        let again = try { asked.recv()? } catch { _ => return }
+        let done = try { bluthund.Index.open(volume, again)?.0 } catch { bluthund.Bad { why } => {
             let _ = read.try_send(.Err(bluthund.Bad { why }))
             continue
         } }
@@ -13,13 +13,14 @@ fn reader(volume: str, asked: std.sync.Channel<bool>, read: std.sync.Channel<Res
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let args = std.os.args()
     // shortcut: one drive. Read all with a letter when somebody misses the others.
     let (volume, drive) = bluthund.volume_of(if args.is_empty() { "C:" } else { args[0] })
     provide { ui.WindowHost, Shell, bluthund.DiskWindows, bluthund.DiskLinux, std.tasks.PoolTasks } {
+        let disk: Option<u64> = .None
         let refused = try {
-            bluthund.disk_close(bluthund.disk_open(volume, false)?)
+            disk = .Some(bluthund.disk_open(volume, false)?)
             false
         } catch { bluthund.Bad { why } => why.contains("access denied") }
         if refused && start_as_administrator() { return 0 }
@@ -27,7 +28,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process } {
         let s = App { drive, light: wants_light(), zone: time_zone() }
         let asked = std.sync.Channel.new<bool>(0)
         let read = std.sync.Channel.new<Result<bluthund.Index, bluthund.Bad>>(0)
-        let _ = asked.try_send(true)
+        let _ = asked.try_send(false)
         scope {
             let reading = fork { reader(volume, asked, read) }
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -44,6 +45,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process } {
                     r.invalidate_all()
                     r.wake_now()
                 }
+                if std.mem.take(mut s.fresh) && disk is .Some(d) && (s.catch_up(d) || (s.tab == 1 && s.old_totals)) {
+                    s.refresh()
+                    r.invalidate_all()
+                    r.wake_now()
+                }
                 follow(mut s, mut r)
                 match std.mem.take(mut s.ask) {
                     .Some(.Read) => { let _ = asked.try_send(true) }
@@ -55,6 +61,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process } {
             r.close()
             std.sync.Channel.close(asked)
             std.tasks.Task.join_ok(move reading)
+            if s.index is .Some(x) { x.save() }
+            if disk is .Some(d) { bluthund.disk_close(d) }
         }
         std.sync.Channel.release(move asked)
         std.sync.Channel.release(move read)
@@ -83,4 +91,12 @@ fn follow(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) {
     }
     r.restore_slot(0, move slot)
     r.wake_now()
+}
+
+/// Whether the list is another one now.
+fn App.catch_up(mut s: App, disk: u64) -> bool needs { bluthund.DiskWindows, bluthund.DiskLinux } {
+    let .Some(x) = move std.mem.take(mut s.index) else { return false }
+    let changed = x.catch_up(disk) ?? 0
+    s.index = .Some(move x)
+    changed > 0
 }

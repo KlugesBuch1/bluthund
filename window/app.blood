@@ -35,6 +35,9 @@ pub struct App {
     started: bool = false
     /// The picked row may be out of sight.
     follow: bool = false
+    /// Somebody is about to look at a new page, so the list should be up to date.
+    fresh: bool = false
+    old_totals: bool = false
 }
 
 /// Takes over what was read. The disk page starts at the top again: a folder may be gone, and its number something else.
@@ -44,8 +47,23 @@ pub fn App.take(mut s: App, move x: bluthund.Index) {
     s.holds = x.inside_of(s.folder, s.totals, ROWS)
     s.index = .Some(move x)
     s.reading = false
+    s.old_totals = false
     s.problem = ""
     s.search()
+}
+
+/// Shows the same page again after the list has changed.
+pub fn App.refresh(mut s: App) {
+    // The open folder can be gone by now.
+    if s.index is .Some(x) && !x.has_name(s.folder) {
+        s.folder = bluthund.ROOT
+        s.holds = []
+    }
+    // Adding up takes long, so only when it is shown.
+    s.old_totals = s.tab == 0
+    if s.tab == 0 { return s.search() }
+    if s.index is .Some(x) { s.totals = x.totals() }
+    s.open_folder(s.folder)
 }
 
 fn App.search(mut s: App) {
@@ -84,17 +102,20 @@ pub fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.tab = n
             s.picked = 0
             s.follow = true
+            s.fresh = true
             if n == 0 { cmds.focus(field_id()) }
         }
         .Query(text) => {
             s.query = move text
             s.search()
             s.follow = true
+            s.fresh = true
         }
         .Kind(n) => {
             s.kind = n
             s.search()
             s.follow = true
+            s.fresh = true
             cmds.focus(field_id())
         }
         .Pick(row) => {
@@ -122,6 +143,7 @@ pub fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.open_folder(file)
                 s.picked = 0
                 s.follow = true
+                s.fresh = true
             } else { cmds.send(.Show(row)) }
         }
         .Up => {
@@ -132,6 +154,7 @@ pub fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.open_folder(next)
             s.picked = 0
             s.follow = true
+            s.fresh = true
         }
         .Read => if !s.reading {
             s.reading = true
