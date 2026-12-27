@@ -1,0 +1,83 @@
+/// The window. Reads the drive on a thread of its own, so that the window answers meanwhile.
+namespace bluthund.window
+
+/// Reads the volume each time somebody asks, until nobody can any more.
+fn reader(volume: str, asked: std.sync.Channel<bool>, read: std.sync.Channel<Result<bluthund.Index, bluthund.Bad>>) needs { bluthund.DiskWindows, bluthund.DiskLinux, std.tasks.Tasks } {
+    loop {
+        let _ = try { asked.recv()? } catch { _ => return }
+        let done = try { bluthund.Index.load(volume)?.0 } catch { bluthund.Bad { why } => {
+            let _ = read.try_send(.Err(bluthund.Bad { why }))
+            continue
+        } }
+        let _ = read.try_send(.Ok(move done))
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process } {
+    let args = std.os.args()
+    // shortcut: one drive. Read all with a letter when somebody misses the others.
+    let (volume, drive) = bluthund.volume_of(if args.is_empty() { "C:" } else { args[0] })
+    provide { ui.WindowHost, Shell, bluthund.DiskWindows, bluthund.DiskLinux, std.tasks.PoolTasks } {
+        let refused = try {
+            bluthund.disk_close(bluthund.disk_open(volume, false)?)
+            false
+        } catch { bluthund.Bad { why } => why.contains("access denied") }
+        if refused && start_as_administrator() { return 0 }
+
+        let s = App { drive, light: wants_light(), zone: time_zone() }
+        let asked = std.sync.Channel.new<bool>(0)
+        let read = std.sync.Channel.new<Result<bluthund.Index, bluthund.Bad>>(0)
+        let _ = asked.try_send(true)
+        scope {
+            let reading = fork { reader(volume, asked, read) }
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            while r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, on) {
+                if read.try_recv() is .Ok(done) {
+                    match move done {
+                        .Ok(x) => s.take(move x)
+                        .Err(bluthund.Bad { why }) => {
+                            s.problem = why
+                            s.reading = false
+                        }
+                    }
+                    r.wake_now()
+                }
+                follow(mut s, mut r)
+                match std.mem.take(mut s.ask) {
+                    .Some(.Read) => { let _ = asked.try_send(true) }
+                    .Some(.Open(path)) => open_path(path, false)
+                    .Some(.Show(path)) => open_path(path, true)
+                    .None => {}
+                }
+            }
+            r.close()
+            std.sync.Channel.close(asked)
+            std.tasks.Task.join_ok(move reading)
+        }
+        std.sync.Channel.release(move asked)
+        std.sync.Channel.release(move read)
+    }
+    0
+}
+
+fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let kind = ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(980.0, 680.0), min: .Some(ui.app.Size.new(720.0, 420.0)) }
+    sh.window_with(ui.app.MAIN, "Bluthund", ui.app.WindowSpec { kind, theme: if s.light { .Light } else { .Dark }, capacity: 2048 })
+    if s.reading { sh.every("reading", std.time.millis(100), .Tick) }
+}
+
+/// Scrolls just so far that the picked row is in sight.
+fn follow(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) {
+    if !std.mem.take(mut s.follow) { return }
+    let .Some(slot) = r.take_slot(0) else { return }
+    let rows = ui.key("root").child("page").child("rows")
+    let at = slot.session.scene.eph.scroll_of(rows)
+    if slot.session.scene.scroll_range_for(rows.bits) is .Some(range) {
+        let top = s.picked.to_f32() * ROW
+        let to = std.num.min(at, top)
+        if top + ROW > to + range.height { to = top + ROW - range.height }
+        let now = slot.session.scene.now_ns
+        if slot.session.scene.eph.scroll_by(rows, to - at, std.num.max(range.most, to), now) { slot.session.scene.pending = slot.session.scene.pending.join(.Paint) }
+    }
+    r.restore_slot(0, move slot)
+}

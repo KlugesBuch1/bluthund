@@ -1,0 +1,308 @@
+/// What the window shows and does. What needs the system is only noted in `ask`, and `main` does it.
+namespace bluthund.window
+
+const ROWS: u64 = 100
+const ROW: f32 = 50.0
+const KINDS: [bluthund.Kind; 6] = [.All, .Documents, .Pictures, .Videos, .Music, .Folders]
+const KIND_NAMES: [str; 6] = ["Everything", "Documents", "Pictures", "Videos", "Music", "Folders"]
+
+@derive(Eq) pub enum Ask { Read, Open(str), Show(str) }
+
+@derive(Eq) pub enum Msg {
+    Tick, Tab(u64), Query(str), Kind(u64), Pick(u64), Open(u64), Show(u64), Move(bool), Enter, Escape, Into(u64), Up, Read
+}
+
+pub struct App {
+    pub drive: str
+    pub light: bool = false
+    pub zone: i64 = 0
+    pub index: Option<bluthund.Index> = .None
+    pub reading: bool = true
+    /// Why there is nothing to show.
+    pub problem: str = ""
+    pub ask: Option<Ask> = .None
+    tab: u64 = 0
+    query: str = ""
+    kind: u64 = 0
+    /// The entries on the search page, and how many more there would be.
+    rows: Vec<u32> = []
+    count: u64 = 0
+    picked: u64 = 0
+    /// The disk page: what each record takes with everything in it, the folder that is open, and what it holds.
+    totals: Vec<u64> = []
+    folder: u64 = bluthund.ROOT
+    holds: Vec<u32> = []
+    started: bool = false
+    /// The picked row may be out of sight.
+    follow: bool = false
+}
+
+/// Takes over what was read. The disk page starts at the top again: a folder may be gone, and its number something else.
+pub fn App.take(mut s: App, move x: bluthund.Index) {
+    s.totals = x.totals()
+    s.folder = bluthund.ROOT
+    s.holds = x.inside_of(s.folder, s.totals, ROWS)
+    s.index = .Some(move x)
+    s.reading = false
+    s.problem = ""
+    s.search()
+}
+
+fn App.search(mut s: App) {
+    s.picked = 0
+    s.rows = []
+    s.count = 0
+    if s.index is .Some(x) {
+        let hits = x.search(s.query)
+        let (rows, count) = x.newest(hits, KINDS[s.kind], ROWS)
+        s.rows = move rows
+        s.count = count
+    }
+}
+
+fn App.open_folder(mut s: App, folder: u64) {
+    if s.index is .Some(x) {
+        s.folder = folder
+        s.holds = x.inside_of(folder, s.totals, ROWS)
+    }
+}
+
+/// The path of the entry in a row of the page that is shown.
+fn App.path_at(s: App, row: u64) -> Option<str> {
+    let rows = if s.tab == 0 { s.rows.view_of() } else { s.holds.view_of() }
+    if row >= rows.len() { return .None }
+    if s.index is .Some(x) { .Some(x.path(rows[row].to_u64(), s.drive)) } else { .None }
+}
+
+pub fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => if !s.started {
+            s.started = true
+            cmds.focus(field_id())
+        }
+        .Tab(n) => {
+            s.tab = n
+            s.picked = 0
+            s.follow = true
+            if n == 0 { cmds.focus(field_id()) }
+        }
+        .Query(text) => {
+            s.query = move text
+            s.search()
+            s.follow = true
+        }
+        .Kind(n) => {
+            s.kind = n
+            s.search()
+            s.follow = true
+            cmds.focus(field_id())
+        }
+        .Pick(row) => s.picked = row
+        .Open(row) => if s.path_at(row) is .Some(p) { s.ask = .Some(.Open(p.clone())) }
+        .Show(row) => if s.path_at(row) is .Some(p) { s.ask = .Some(.Show(p.clone())) }
+        .Move(down) => {
+            let rows = if s.tab == 0 { s.rows.len() } else { s.holds.len() }
+            if down && s.picked + 1 < rows { s.picked += 1 }
+            if !down && s.picked > 0 { s.picked -= 1 }
+            s.follow = true
+        }
+        .Enter => if s.tab == 0 { cmds.send(.Open(s.picked)) } else { cmds.send(.Into(s.picked)) }
+        .Escape => if s.tab == 0 { cmds.send(.Query("")) } else { cmds.send(.Up) }
+        .Into(row) => {
+            let next: Option<u64> = .None
+            if s.index is .Some(x) && row < s.holds.len() {
+                let file = x.file_of(s.holds[row].to_u64())
+                if x.is_folder(file) { next = .Some(file) }
+            }
+            if next is .Some(file) {
+                s.open_folder(file)
+                s.picked = 0
+                s.follow = true
+            } else { cmds.send(.Show(row)) }
+        }
+        .Up => {
+            let next = bluthund.ROOT
+            if s.index is .Some(x) && s.folder != bluthund.ROOT { next = x.folder_of(x.entry_of(s.folder)) }
+            // The one above may be missing on a damaged volume.
+            if s.index is .Some(x) && (next >= x.records() || !x.has_name(next)) { next = bluthund.ROOT }
+            s.open_folder(next)
+            s.picked = 0
+            s.follow = true
+        }
+        .Read => if !s.reading {
+            s.reading = true
+            s.ask = .Some(.Read)
+        }
+    }
+}
+
+fn field_id() -> ui.Id { ui.key("root").child("page").child("box").child("field") }
+
+/// 1234567 as 1,234,567.
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A time of Windows as 2026-12-27 21:06, or nothing for none.
+pub fn date(changed: u64, zone: i64) -> str {
+    let minutes = ((changed / 10_000_000).to_i64() + zone / 10_000_000) / 60
+    // Before 1970 and after 9999 is no real date.
+    let since = minutes - 11_644_473_600 / 60
+    if changed == 0 || since < 0 || since > 4_223_376_000 { return "" }
+    let d = std.time.civil_from_days(since / 1440)
+    let at = (since % 1440).to_u64()
+    "${d.year}-${two(d.month.to_u64())}-${two(d.day.to_u64())} ${two(at / 60)}:${two(at % 60)}"
+}
+
+/// `text`, cut to `room` points: the end is lost, or the beginning.
+fn fit(mut v: ui.View<Msg>, text: str, room: f32, font: ui.Font, keep_end: bool) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let low: u64 = 0
+    let high = text.len()
+    // The most bytes that fit.
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if v.measure_text(cut(text, middle, keep_end), font) <= room { low = middle } else { high = middle - 1 }
+    }
+    cut(text, low, keep_end)
+}
+fn cut(text: str, bytes: u64, keep_end: bool) -> str {
+    if keep_end {
+        let from = text.len() - bytes
+        while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+        "…${text[from..]}"
+    } else { "${text[0..text.floor_char_boundary(bytes)]}…" }
+}
+
+struct Look { t: ui.Theme, theme: ui.tokens.Theme, small: ui.Font, bold: ui.Font }
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let look = Look {
+        t: if s.light { ui.Theme.light() } else { ui.Theme.dark() }
+        theme: if s.light { .Light } else { .Dark }
+        small: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        bold: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    }
+    let root = v.style(ui.Style { bg: .Some(look.t.bg), color: .Some(look.t.text), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } })
+    let muted = v.style(ui.Style { color: .Some(look.t.muted), font: look.small })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Move(true))
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Move(false))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Enter)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+        v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, .Read)
+        v.row("top", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            ui.kit.tabs(mut v, "tabs", ["Search", "Disk usage"], s.tab, .Pill, look.theme, { n => Msg.Tab(n) })
+            v.space()
+            let state = if s.reading { "Reading ${s.drive} …" } else if s.index is .Some(x) { "${grouped(x.entries())} names on ${s.drive}" } else { "" }
+            v.text("state", state, muted)
+            ui.kit.button(mut v, "read", "Read again", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.reading }, look.theme, .Read)
+        }
+        v.col("page", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            if s.tab == 0 { search_page(s, look, mut v) } else { disk_page(s, look, mut v) }
+        }
+    }
+}
+
+fn message(text: str, look: Look, mut v: ui.View<Msg>) {
+    v.col("message", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.text("text", text, v.style(ui.Style { color: .Some(look.t.muted) }))
+    }
+}
+
+fn search_page(s: App, look: Look, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(look.t.surface), border: .Some(look.t.border), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(14.0, 10.0) })
+    let font = ui.Font.sized(18.0, ui.FACE_REGULAR)
+    v.row("box", ui.Box { style: box }) { mut v =>
+        // The room around the text belongs to the field too.
+        v.on_input() { move event => if event.kind is .Down { .. } { ui.Reply.Send(Msg.Tab(0)) } else { ui.Reply.Pass } }
+        v.field("field", "Search for a file", s.query, ui.FieldSpec { h: .Fixed(26.0), font: .Some(font), style: v.style(ui.Style { bg: .Some(look.t.surface), color: .Some(look.t.text) }) }, { move text => Msg.Query(move text) })
+    }
+    ui.kit.segments(mut v, "kinds", KIND_NAMES, s.kind, std.num.min(v.vp().w - 40.0, 560.0), look.theme, { n => Msg.Kind(n) })
+    if !s.problem.is_empty() { return message(s.problem, look, mut v) }
+    let .Some(x) = s.index else { return message("One moment, reading the names of all files …", look, mut v) }
+    if s.query.trim().is_empty() { return message("Type any part of the name. Several words can be in any order.", look, mut v) }
+    if s.rows.is_empty() { return message("No name has that.", look, mut v) }
+    let more = if s.count > s.rows.len() { ", the ${s.rows.len()} newest are shown" } else { "" }
+    v.text("count", "${grouped(s.count)} found$more", v.style(ui.Style { color: .Some(look.t.muted), font: look.small }))
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..s.rows.len() {
+            let entry = s.rows[i].to_u64()
+            let file = x.file_of(entry)
+            let name = std.bytes.to_str(x.name(entry)) ?? ""
+            let path = x.path(entry, s.drive)
+            let folder: view str = path[0..path.len() - name.len() - 1]
+            let size = if x.is_folder(file) { "Folder" } else { bluthund.amount(x.size_of(file)) }
+            row(s, i, name, "$folder\\", size, date(x.changed_of(file), s.zone), -1.0, look, mut v)
+        }
+    }
+}
+
+fn disk_page(s: App, look: Look, mut v: ui.View<Msg>) {
+    if !s.problem.is_empty() { return message(s.problem, look, mut v) }
+    let .Some(x) = s.index else { return message("One moment, reading the sizes of all files …", look, mut v) }
+    let whole = std.num.max(s.totals[s.folder], 1)
+    let path = if s.folder == bluthund.ROOT { "${s.drive}\\" } else { x.path(x.entry_of(s.folder), s.drive) }
+    v.row("where", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        ui.kit.button(mut v, "up", "Up", ui.kit.ButtonStyle { size: .Sm, disabled: s.folder == bluthund.ROOT }, look.theme, .Up)
+        let text = fit(mut v, path, v.vp().w - 260.0, look.bold, true)
+        v.text("path", text, v.style(ui.Style { font: look.bold }))
+        v.space()
+        v.text("sum", bluthund.amount(s.totals[s.folder]), v.style(ui.Style { font: look.bold }))
+    }
+    if s.holds.is_empty() { return message("Nothing in here takes space of its own.", look, mut v) }
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..s.holds.len() {
+            let entry = s.holds[i].to_u64()
+            let file = x.file_of(entry)
+            let part = s.totals[file].to_f32() / whole.to_f32()
+            let kind = if x.is_folder(file) { "Folder" } else { "File" }
+            row(s, i, std.bytes.to_str(x.name(entry)) ?? "", kind, bluthund.amount(s.totals[file]), "${(part * 100.0 + 0.5).to_u64()}%", part, look, mut v)
+        }
+    }
+}
+
+/// One line of either page. `part` is how much of the bar is full, below 0 for none.
+fn row(s: App, i: u64, name: str, under: str, size: str, right: str, part: f32, look: Look, mut v: ui.View<Msg>) {
+    let picked = i == s.picked
+    let bg = if picked { ui.Color.over_srgb(look.t.bg, look.t.accent, 0.16) } else { look.t.bg }
+    let style = v.style(ui.Style {
+        bg: .Some(bg), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0)
+        hover_bg: .Some(ui.Color.over_srgb(bg, look.t.text, 0.05))
+    })
+    let muted = v.style(ui.Style { color: .Some(look.t.muted), font: look.small })
+    let end = v.style(ui.Style { color: .Some(look.t.muted), font: ui.Font { align: .Right, tabular_digits: true, ..look.small } })
+    let room = v.vp().w - 40.0 - 24.0 - 80.0 - 120.0 - 3.0 * 12.0 - if picked { 190.0 } else { 0.0 }
+    v.row_ix(i, ui.Box { h: .Fixed(ROW), align: .Center, gap: 12.0, style }) { mut v =>
+        v.on_input() { move event =>
+            match event.kind {
+                .Down { button: .Left, clicks } => ui.Reply.Send(if clicks < 2 { Msg.Pick(i) } else if s.tab == 0 { Msg.Open(i) } else { Msg.Into(i) })
+                .Down { button: .Right, .. } => ui.Reply.Send(Msg.Show(i))
+                _ => ui.Reply.Pass
+            }
+        }
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("name", fit(mut v, name, room, look.bold, false), v.style(ui.Style { font: look.bold }))
+            if part < 0.0 { v.text("under", fit(mut v, under, room, look.small, true), muted) } else {
+                let track = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(look.t.bg, look.t.text, 0.08)), corners: .Capsule, clip_children: true })
+                v.col("track", ui.Box { h: .Fixed(5.0), w: .Fixed(room), style: track }) { mut v =>
+                    v.rect("full", ui.Box { w: .Fixed(std.num.max(room * part, 2.0)), h: .Fill, style: v.style(ui.Style { bg: .Some(look.t.accent), corners: .Capsule }) })
+                }
+            }
+        }
+        if picked {
+            ui.kit.button(mut v, "open", if s.tab == 0 { "Open" } else if under == "Folder" { "Look inside" } else { "Open" }, ui.kit.ButtonStyle { size: .Sm }, look.theme, if s.tab == 1 && under == "Folder" { Msg.Into(i) } else { Msg.Open(i) })
+            ui.kit.button(mut v, "show", "Show in folder", ui.kit.ButtonStyle { size: .Sm }, look.theme, .Show(i))
+        }
+        v.text_box("size", size, .Fixed(80.0), .Hug, end)
+        v.text_box("right", right, .Fixed(120.0), .Hug, end)
+    }
+}

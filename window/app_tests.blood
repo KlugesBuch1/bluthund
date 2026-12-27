@@ -1,0 +1,74 @@
+namespace bluthund.window
+
+fn utf16(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in std.utf16.utf8_to_utf16(s) {
+        out.push((u & 255).to_u8())
+        out.push((u >> 8).to_u8())
+    }
+    out
+}
+
+/// C:\Schule\{mathe.pdf, bio.docx} and C:\mathe.exe.
+fn some_app() -> App {
+    let part = bluthund.Part.new(40)
+    let files: [(u64, u64, str, u8, u64); 4] = [(20, bluthund.ROOT, "Schule", bluthund.FOLDER, 0), (21, 20, "mathe.pdf", 0, 300), (22, 20, "bio.docx", 0, 100), (23, bluthund.ROOT, "mathe.exe", 0, 50)]
+    part.add_name(bluthund.ROOT, bluthund.ROOT, utf16("."))
+    part.facts.push(bluthund.Fact { record: bluthund.ROOT.to_u32(), kind: bluthund.FOLDER, size: 0, taken: 0, changed: 0 })
+    for (record, folder, name, kind, size) in files {
+        part.add_name(record, folder, utf16(name))
+        part.facts.push(bluthund.Fact { record: record.to_u32(), kind, size, taken: size, changed: record })
+    }
+    let s = App { drive: "C:" }
+    s.take(bluthund.Index.join([move part], 40))
+    s
+}
+
+fn App.send(mut s: App, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, move msg, mut cmds)
+    while cmds.pop() is .Some(e) { if e is .Send { msg } { on(mut s, msg.clone(), mut cmds) } }
+}
+
+test "search and open" {
+    let s = some_app()
+    s.send(.Query("mathe"))
+    assert s.count == 2
+    s.send(.Move(true))
+    s.send(.Move(true))
+    s.send(.Enter)
+    assert s.ask == .Some(.Open("C:\\Schule\\mathe.pdf"))
+    s.send(.Kind(1))
+    assert s.count == 1 && s.picked == 0
+    s.send(.Escape)
+    assert s.query == ""
+    // A click that comes after its row is gone.
+    s.ask = .None
+    s.send(.Query("nothing"))
+    s.send(.Open(0))
+    assert s.ask == .None
+}
+
+test "walk through the disk" {
+    let s = some_app()
+    s.send(.Tab(1))
+    assert s.holds.len() == 2 && s.totals[bluthund.ROOT] == 450
+    s.send(.Enter)
+    assert s.folder == 20 && s.holds.len() == 2
+    s.send(.Move(true))
+    s.send(.Enter)
+    assert s.ask == .Some(.Show("C:\\Schule\\bio.docx"))
+    s.send(.Escape)
+    assert s.folder == bluthund.ROOT
+    s.send(.Up)
+    assert s.folder == bluthund.ROOT
+}
+
+test "dates and numbers" {
+    assert date(0, 0) == ""
+    assert date(134_112_345_600_000_000, 0) == "2025-12-26 14:56"
+    assert date(134_112_345_600_000_000, 36_000_000_000) == "2025-12-26 15:56"
+    assert date(1, 0) == "" && date(0xffffffffffffffff, 0) == "" && date(5, -500_000_000_000) == ""
+    assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(1234567) == "1,234,567"
+    assert cut("Übung", 1, false) == "…" && cut("aÜ", 2, true) == "…Ü" && cut("aÜ", 1, true) == "…"
+}

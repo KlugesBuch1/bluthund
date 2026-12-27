@@ -1,0 +1,15 @@
+Package {
+    name: "bluthund.window"
+    version: "0.1.0"
+    entry: "bluthund.window.main"
+    deps: [
+        Dep { name: "bluthund", source: .Path { path: ".." }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["ShellExecuteW", "RegGetValueW", "FileTimeToLocalFileTime"]
+        windows: Link { libs: ["shell32", "advapi32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}
