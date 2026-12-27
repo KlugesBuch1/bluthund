@@ -1,3 +1,5 @@
 *.exe
 *.img
 /target
+/bench.txt
+/bench.tmp
