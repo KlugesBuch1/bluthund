@@ -1,0 +1,255 @@
+/// Reads the file table (MFT) of an NTFS volume. Everything in it comes from the disk, so every offset is checked before it is used.
+namespace bluthund
+
+pub struct Bad { why: str }
+
+/// Where the file table is. All in bytes.
+@derive(Copy)
+pub struct Volume {
+    pub cluster: u64
+    pub record: u64
+    pub mft: u64
+}
+
+/// A piece of a file on the volume, in bytes. A piece that is not stored has `at` 0.
+@derive(Copy, Eq)
+pub struct Run {
+    pub at: u64
+    pub len: u64
+}
+
+/// `$BadClus`. One of its streams claims to be as large as the volume and takes nothing.
+const BAD_CLUSTERS: u64 = 8
+const STANDARD_LIST: u32 = 0x20
+const FILE_NAME: u32 = 0x30
+const DATA: u32 = 0x80
+const END: u32 = 0xffffffff
+/// A file reference is a record number and, in the upper 16 bits, how often the record was reused.
+pub const RECORD_BITS: u64 = 0xffffffffffff
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+priv fn u32_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+priv fn u64_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+pub fn read_boot(b: [u8]) -> Volume fails { Bad } {
+    if b.len < 512 || b[3..11] != b"NTFS    " { fail Bad { why: "this is not an NTFS volume" } }
+    let sector = u16_at(b, 11)
+    // Above 128 the number stands for a power of two.
+    let per_cluster = b[13].to_u64()
+    if per_cluster > 128 { per_cluster = if per_cluster >= 240 { 1 << (256 - per_cluster) } else { 0 } }
+    let cluster = sector * per_cluster
+    let size = b[64].to_u64()
+    let record = if size < 128 { size * cluster } else if size >= 236 { 1 << (256 - size) } else { 0 }
+    let first = u64_at(b, 48)
+    if sector < 512 || cluster == 0 || record < 512 || record > 65536 || record % 512 != 0 || first > (1 << 44) {
+        fail Bad { why: "the volume's boot sector is damaged" }
+    }
+    Volume { cluster, record, mft: first * cluster }
+}
+
+/// Puts back the last two bytes of each 512, which NTFS replaces to notice half-written records. False for a record that is
+/// unused or was being written.
+pub fn repair(mut r: [u8]) -> bool {
+    if r.len < 48 || r[0..4] != b"FILE" { return false }
+    let list = u16_at(r, 4)
+    let count = u16_at(r, 6)
+    if count < 2 || (count - 1) * 512 > r.len || list + count * 2 > r.len { return false }
+    for i in 1..count {
+        let end = i * 512 - 2
+        if r[end] != r[list] || r[end + 1] != r[list + 1] { return false }
+        r[end] = r[list + i * 2]
+        r[end + 1] = r[list + i * 2 + 1]
+    }
+    true
+}
+
+/// One attribute of a record: its type and where it lies.
+@derive(Copy)
+pub struct Attribute {
+    pub kind: u32
+    pub at: u64
+    pub len: u64
+}
+
+/// The attribute at `at`, or none at the end of the record.
+pub fn attribute(r: [u8], at: u64) -> Option<Attribute> {
+    let used = std.num.min(u32_at(r, 24), r.len)
+    if at < 42 || at + 24 > used { return .None }
+    let kind = std.bytes.load_u32_le(r, at)
+    let len = u32_at(r, at + 4)
+    if kind == END || len < 24 || at + len > used { return .None }
+    .Some(Attribute { kind, at, len })
+}
+pub fn first_attribute(r: [u8]) -> u64 { u16_at(r, 20) }
+
+/// The content of an attribute that is stored inside the record: from where to where.
+pub fn inside(r: [u8], a: Attribute) -> Option<(u64, u64)> {
+    let from = u16_at(r, a.at + 20)
+    let len = u32_at(r, a.at + 16)
+    if r[a.at + 8] != 0 || from + len > a.len { return .None }
+    .Some((a.at + from, a.at + from + len))
+}
+
+/// Where the content of an attribute that is stored outside of the record lies.
+pub fn runs_of(r: [u8], a: Attribute, cluster: u64, mut out: Vec<Run>) fails { Bad } {
+    if r[a.at + 8] == 0 || a.len < 64 { fail Bad { why: "an attribute has no place on the disk" } }
+    let i = a.at + u16_at(r, a.at + 32)
+    let end = a.at + a.len
+    let place: i64 = 0
+    while i < end && r[i] != 0 {
+        let n = (r[i] & 15).to_u64()
+        let m = (r[i] >> 4).to_u64()
+        i += 1
+        if n == 0 || n > 6 || m > 6 || i + n + m > end { fail Bad { why: "a list of clusters is damaged" } }
+        let len: u64 = 0
+        for k in 0..n { len = len | (r[i + k].to_u64() << (k * 8)) }
+        i += n
+        let step: u64 = 0
+        for k in 0..m { step = step | (r[i + k].to_u64() << (k * 8)) }
+        i += m
+        let by = step.to_i64()
+        if m > 0 && r[i - 1] >= 128 { by -= 1i64 << (m * 8).to_i64() }
+        place += by
+        if place < 0 || place > (1 << 47) || len > (1 << 40) { fail Bad { why: "a list of clusters is damaged" } }
+        out.push(Run { at: if m == 0 { 0 } else { place.to_u64() * cluster }, len: len * cluster })
+    }
+}
+
+/// Reads one record into the index. A file with many attributes has more records, which name their first one.
+pub fn Index.add_record(mut x: Index, r: [u8], number: u64) {
+    let flags = u16_at(r, 22)
+    if flags & 1 == 0 { return }
+    let base = u64_at(r, 32) & RECORD_BITS
+    let file = if base == 0 { number } else { base }
+    if file >= x.records() { return }
+    if base == 0 { x.mark(file, flags & 2 != 0) }
+    let at = first_attribute(r)
+    while attribute(r, at) is .Some(a) {
+        at += a.len
+        if a.kind == FILE_NAME {
+            let .Some((from, to)) = inside(r, a) else { continue }
+            if from + 66 > to { continue }
+            let units = r[from + 64].to_u64()
+            // Type 2 is the short name for DOS, which stands beside a long one.
+            if r[from + 65] == 2 || from + 66 + units * 2 > to { continue }
+            x.add_name(file, u64_at(r, from) & RECORD_BITS, r[from + 66..from + 66 + units * 2])
+        } else if a.kind == DATA && file != BAD_CLUSTERS {
+            let named = r[a.at + 9] != 0
+            if r[a.at + 8] == 0 {
+                if !named { x.add_size(file, u32_at(r, a.at + 16), 0) }
+            } else if a.len >= 64 && u64_at(r, a.at + 16) == 0 {
+                // Compressed and sparse files say separately how much they really take.
+                let packed = u16_at(r, a.at + 12) & 0x80ff != 0 && a.len >= 72
+                x.add_size(file, if named { 0 } else { u64_at(r, a.at + 48) }, u64_at(r, a.at + if packed { 64 } else { 40 }))
+            }
+        }
+    }
+}
+
+// ---- The file table itself
+
+/// Fills `into` with what lies at `at` in a file that is stored in `runs`.
+priv fn read_runs(fd: i32, runs: Vec<Run>, at: u64, mut into: [u8]) needs { DiskWindows, DiskLinux } fails { Bad } {
+    let start: u64 = 0
+    let done: u64 = 0
+    for run in runs {
+        if done == into.len { return }
+        let from = at + done
+        if from < start + run.len {
+            let n = std.num.min(into.len - done, start + run.len - from)
+            if run.at == 0 { fail Bad { why: "the file table has a hole" } }
+            disk_read(fd, run.at + (from - start), mut into[done..done + n])?
+            done += n
+        }
+        start += run.len
+    }
+    if done < into.len { fail Bad { why: "the file table ends too early" } }
+}
+
+/// Where the file table lies and how long it is. Record 0 describes the table itself. On a full disk it is in so many
+/// pieces that their list continues in other records.
+priv fn table(fd: i32, v: Volume) -> (Vec<Run>, u64) needs { DiskWindows, DiskLinux } fails { Bad } {
+    // The sectors of a volume have up to 4096 bytes.
+    let room = std.num.max(v.record, 4096)
+    let first: Vec<u8> = Vec.filled(room, 0)
+    disk_read(fd, v.mft, mut first)?
+    if !repair(mut first[0..v.record]) { fail Bad { why: "the file table's first record is damaged" } }
+    let r = first.view_of()[0..v.record]
+    let runs: Vec<Run> = []
+    let size: u64 = 0
+    let more: Vec<u64> = []
+    let at = first_attribute(r)
+    while attribute(r, at) is .Some(a) {
+        at += a.len
+        if a.kind == DATA && r[a.at + 9] == 0 {
+            runs_of(r, a, v.cluster, mut runs)?
+            if size == 0 { size = u64_at(r, a.at + 48) }
+        } else if a.kind == STANDARD_LIST {
+            let list: Vec<u8> = []
+            if inside(r, a) is .Some((from, to)) {
+                list = r[from..to].to_vec()
+            } else {
+                let place: Vec<Run> = []
+                runs_of(r, a, v.cluster, mut place)?
+                let whole = u64_at(r, a.at + 48)
+                if whole > 1 << 20 { fail Bad { why: "the file table's own list is damaged" } }
+                list = Vec.filled((whole + 4095) / 4096 * 4096, 0)
+                read_runs(fd, place, 0, mut list)?
+                list.truncate(whole)
+            }
+            let l = list.view_of()
+            let i: u64 = 0
+            while i + 26 <= l.len {
+                let step = u16_at(l, i + 4)
+                if step < 26 { break }
+                let record = u64_at(l, i + 16) & RECORD_BITS
+                if std.bytes.load_u32_le(l, i) == DATA && l[i + 6] == 0 && record != 0 && !more.contains(record) { more.push(record) }
+                i += step
+            }
+        }
+    }
+    for number in more {
+        let b: Vec<u8> = Vec.filled(room, 0)
+        let sectors = number * v.record / room * room
+        read_runs(fd, runs, sectors, mut b)?
+        let skip = number * v.record - sectors
+        if !repair(mut b[skip..skip + v.record]) { fail Bad { why: "a record of the file table is damaged" } }
+        let part = b.view_of()[skip..skip + v.record]
+        let i = first_attribute(part)
+        while attribute(part, i) is .Some(a) {
+            i += a.len
+            if a.kind == DATA && part[a.at + 9] == 0 { runs_of(part, a, v.cluster, mut runs)? }
+        }
+    }
+    (runs, size)
+}
+
+const PIECE: u64 = 4 << 20
+
+/// Reads the names, places and sizes of all files of the volume `path`.
+pub fn Index.load(path: str) -> Index needs { DiskWindows, DiskLinux } fails { Bad } {
+    let fd = disk_open(path)?
+    defer disk_close(fd)
+    let boot: Vec<u8> = Vec.filled(4096, 0)
+    disk_read(fd, 0, mut boot)?
+    let v = read_boot(boot)?
+    let (runs, size) = table(fd, v)?
+    // Its size decides how much memory is taken, so its end has to exist.
+    if size < v.record { fail Bad { why: "the file table is empty" } }
+    read_runs(fd, runs, (size - 1) / 4096 * 4096, mut boot)?
+    let x = Index.with_records(size / v.record)?
+    let buffer: Vec<u8> = Vec.filled(PIECE, 0)
+    let at: u64 = 0
+    while at < size {
+        let n = std.num.min(PIECE, size - at)
+        // Whole sectors again. The table is always given whole clusters.
+        read_runs(fd, runs, at, mut buffer[0..(n + 4095) / 4096 * 4096])?
+        let i: u64 = 0
+        while i + v.record <= n {
+            if repair(mut buffer[i..i + v.record]) { x.add_record(buffer.view_of()[i..i + v.record], (at + i) / v.record) }
+            i += v.record
+        }
+        at += n
+    }
+    x
+}

@@ -1,0 +1,188 @@
+/// All names of a volume in one piece of memory, so that a search is a single pass over it.
+namespace bluthund
+
+pub const ROOT: u64 = 5
+const IN_USE: u8 = 1
+const FOLDER: u8 = 2
+
+/// An entry is one name of a file. A file with hard links has several.
+pub struct Index {
+    /// The names in small letters, each followed by a zero, and the same as they are written. Both have the same length.
+    small: std.bytes.Bytes
+    shown: std.bytes.Bytes
+    /// By entry: where its name begins, the file's record and the folder's.
+    starts: Vec<u64>
+    file: Vec<u32>
+    folder: Vec<u32>
+    /// By record.
+    kind: Vec<u8>
+    size: Vec<u64>
+    taken: Vec<u64>
+    /// The file's first entry plus one, or 0.
+    first: Vec<u32>
+}
+
+pub fn Index.with_records(n: u64) -> Index fails { Bad } {
+    if n > 0xfffffff0 { fail Bad { why: "the file table is too long" } }
+    Index {
+        small: std.bytes.Bytes.with_capacity(n * 24)
+        shown: std.bytes.Bytes.with_capacity(n * 24)
+        starts: Vec.with_capacity(n)
+        file: Vec.with_capacity(n)
+        folder: Vec.with_capacity(n)
+        kind: Vec.filled(n, 0)
+        size: Vec.filled(n, 0)
+        taken: Vec.filled(n, 0)
+        first: Vec.filled(n, 0)
+    }
+}
+
+pub fn Index.records(x: Index) -> u64 { x.kind.len() }
+pub fn Index.entries(x: Index) -> u64 { x.starts.len() }
+pub fn Index.is_folder(x: Index, record: u64) -> bool { x.kind[record] & FOLDER != 0 }
+pub fn Index.file_of(x: Index, entry: u64) -> u64 { x.file[entry].to_u64() }
+pub fn Index.size_of(x: Index, record: u64) -> u64 { x.size[record] }
+
+pub fn Index.mark(mut x: Index, record: u64, folder: bool) { x.kind[record] = IN_USE | if folder { FOLDER } else { 0 } }
+
+pub fn Index.add_size(mut x: Index, record: u64, size: u64, taken: u64) {
+    if size != 0 { x.size[record] = size }
+    x.taken[record] = x.taken[record].saturating_add(taken)
+}
+
+/// The small letter for a capital one.
+// shortcut: only Latin-1, Greek and Cyrillic, whose small letters are as long in UTF-8. Use the volume's $UpCase when others are missed.
+pub fn small_letter(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c < 0xc0 { return c }
+    if (c <= 0xde && c != 0xd7) || (c >= 0x391 && c <= 0x3a9) || (c >= 0x410 && c <= 0x42f) { return c + 32 }
+    if c >= 0x400 && c <= 0x40f { return c + 80 }
+    c
+}
+
+priv fn push_letter(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { return out.push_byte(c.to_u8()) }
+    if c < 0x800 { out.push_byte((0xc0 | (c >> 6)).to_u8()) } else {
+        if c < 0x10000 { out.push_byte((0xe0 | (c >> 12)).to_u8()) } else {
+            out.push_byte((0xf0 | (c >> 18)).to_u8())
+            out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        }
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+    }
+    out.push_byte((0x80 | (c & 63)).to_u8())
+}
+
+/// Adds a name, which is UTF-16 on the disk. Halves of a pair that stand alone become U+FFFD.
+pub fn Index.add_name(mut x: Index, record: u64, folder: u64, name: [u8]) {
+    let entry = x.starts.len()
+    if x.first[record] == 0 { x.first[record] = (entry + 1).to_u32() }
+    x.starts.push(x.small.len())
+    x.file.push(record.to_u32())
+    // A folder that can't exist, so that the path says so.
+    x.folder.push(if folder < x.kind.len() { folder.to_u32() } else { std.u32.MAX })
+    let i: u64 = 0
+    while i + 1 < name.len {
+        let c = std.bytes.load_u16_le(name, i).to_u32()
+        i += 2
+        if c >= 0xd800 && c < 0xe000 {
+            let low = if i + 1 < name.len { std.bytes.load_u16_le(name, i).to_u32() } else { 0 }
+            if c < 0xdc00 && low >= 0xdc00 && low < 0xe000 {
+                c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+                i += 2
+            } else { c = 0xfffd }
+        }
+        // A zero ends a name here, and no real one has it.
+        if c == 0 { c = 0xfffd }
+        push_letter(mut x.shown, c)
+        push_letter(mut x.small, small_letter(c))
+    }
+    x.shown.push_byte(0)
+    x.small.push_byte(0)
+}
+
+pub fn Index.name(x: Index, entry: u64) -> [u8] {
+    let from = x.starts[entry]
+    let to = if entry + 1 < x.starts.len() { x.starts[entry + 1] } else { x.shown.len() }
+    x.shown.view_of()[from..to - 1]
+}
+
+/// The path of an entry, with `drive` in front.
+pub fn Index.path(x: Index, entry: u64, drive: str) -> str {
+    let parts: Vec<u64> = [entry]
+    let folder = x.folder[entry].to_u64()
+    // Folders that contain each other only exist on a damaged volume.
+    while folder != ROOT && parts.len() < 1000 {
+        if folder >= x.first.len() || x.first[folder] == 0 { break }
+        let e = x.first[folder].to_u64() - 1
+        parts.push(e)
+        folder = x.folder[e].to_u64()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(drive)
+    if folder != ROOT { out.push_str("\\?") }
+    for i in 0..parts.len() {
+        out.push_byte('\\')
+        out.push_bytes(x.name(parts[parts.len() - 1 - i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// The entries whose name has every word of `text`, in any order and without a difference between capital and small letters.
+pub fn Index.search(x: Index, text: str) -> Vec<u32> {
+    let words: Vec<std.bytes.Bytes> = []
+    for part in text.split(" ") {
+        if part.is_empty() { continue }
+        let word = std.bytes.Bytes.new()
+        for c in part.chars() { push_letter(mut word, small_letter(c)) }
+        words.push(move word)
+    }
+    let hits: Vec<u32> = []
+    if words.is_empty() { return hits }
+    // The longest word is the rarest, more or less.
+    words.sort_by { a, b => b.len().cmp(a.len()) }
+    let all = x.small.view_of()
+    let entries = x.starts.len()
+    let at: u64 = 0
+    let entry: u64 = 0
+    while at < all.len {
+        at = std.bytes.find(all, at, all.len, words[0].view_of())
+        if at >= all.len { break }
+        while entry + 1 < entries && x.starts[entry + 1] <= at { entry += 1 }
+        let from = x.starts[entry]
+        let to = if entry + 1 < entries { x.starts[entry + 1] } else { all.len }
+        let every = true
+        for i in 1..words.len() { if std.bytes.find(all, from, to, words[i].view_of()) >= to { every = false } }
+        if every { hits.push(entry.to_u32()) }
+        at = to
+    }
+    hits
+}
+
+/// What each record takes on the disk, folders with everything in them.
+pub fn Index.totals(x: Index) -> Vec<u64> {
+    let out = x.taken.clone()
+    for record in 0..x.records() {
+        let taken = x.taken[record]
+        if taken == 0 || x.first[record] == 0 { continue }
+        let at = record
+        for _ in 0..1000 {
+            if at == ROOT || x.first[at] == 0 { break }
+            at = x.folder[x.first[at].to_u64() - 1].to_u64()
+            if at >= out.len() { break }
+            out[at] = out[at].saturating_add(taken)
+        }
+    }
+    out
+}
+
+/// The records with the largest numbers in `by`, only folders or only files, largest first.
+pub fn Index.largest(x: Index, by: Vec<u64>, folders: bool, most: u64) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for record in 0..x.records() {
+        if by[record] > 0 && record != ROOT && x.first[record] != 0 && x.is_folder(record) == folders { all.push(record.to_u32()) }
+    }
+    all.sort_by { a, b => by[b.to_u64()].cmp(by[a.to_u64()]) }
+    all.truncate(most)
+    all
+}
+pub fn Index.entry_of(x: Index, record: u64) -> u64 { x.first[record].to_u64() - 1 }
