@@ -62,7 +62,7 @@ priv fn joined(move x: Part) -> Index {
 
 test "a search needs every word, in any order, and ignores capitals" {
     let x = Part.new(20)
-    x.facts.push(Fact { record: 10, kind: FOLDER, size: 0, taken: 0 })
+    x.facts.push(Fact { record: 10, kind: FOLDER, size: 0, taken: 0, changed: 0 })
     x.add_name(10, ROOT, utf16("Fotos"))
     x.add_name(11, 10, utf16("ÄRGER in Wien.jpg"))
     x.add_name(12, 10, utf16("wien 😀.png"))
@@ -77,13 +77,13 @@ test "a search needs every word, in any order, and ignores capitals" {
 
 test "folders have the sum of what is in them" {
     let x = Part.new(20)
-    x.facts.push(Fact { record: 10, kind: FOLDER, size: 0, taken: 0 })
-    x.facts.push(Fact { record: 11, kind: FOLDER, size: 0, taken: 0 })
+    x.facts.push(Fact { record: 10, kind: FOLDER, size: 0, taken: 0, changed: 0 })
+    x.facts.push(Fact { record: 11, kind: FOLDER, size: 0, taken: 0, changed: 0 })
     x.add_name(10, ROOT, utf16("a"))
     x.add_name(11, 10, utf16("b"))
     x.add_name(12, 11, utf16("c"))
     x.add_name(12, 10, utf16("a second name for c"))
-    x.facts.push(Fact { record: 12, kind: 0, size: 5, taken: 4096 })
+    x.facts.push(Fact { record: 12, kind: 0, size: 5, taken: 4096, changed: 0 })
     let x = joined(move x)
     let t = x.totals()
     assert t[10] == 4096 && t[11] == 4096 && t[12] == 4096
@@ -94,8 +94,36 @@ test "folders that contain each other come to an end" {
     let x = Part.new(20)
     x.add_name(10, 11, utf16("a"))
     x.add_name(11, 10, utf16("b"))
-    x.facts.push(Fact { record: 10, kind: 0, size: 1, taken: 1 })
+    x.facts.push(Fact { record: 10, kind: 0, size: 1, taken: 1, changed: 0 })
     let x = joined(move x)
     assert x.path(1, "C:").starts_with("C:\\?\\")
     assert x.totals()[11] > 0
+}
+
+test "the newest of a kind come first" {
+    let x = Part.new(200)
+    for i in 0..100u64 {
+        x.add_name(20 + i, ROOT, utf16(if i % 2 == 0 { "Mathe $i.DOCX" } else { "mathe $i.png" }))
+        x.facts.push(Fact { record: (20 + i).to_u32(), kind: 0, size: 1, taken: 1, changed: 1000 + (i * 37) % 100 })
+    }
+    x.add_name(150, ROOT, utf16("mathe.docx"))
+    x.facts.push(Fact { record: 150, kind: FOLDER, size: 0, taken: 0, changed: 5000 })
+    let x = Index.join([move x], 200)
+    let hits = x.search("mathe")
+    let (best, count) = x.newest(hits, .Documents, 3)
+    assert count == 50
+    let dates = [x.changed_of(x.file_of(e.to_u64())) for e in best]
+    assert dates == [1098, 1096, 1094]
+    assert x.newest(hits, .Folders, 3).1 == 1
+    assert x.newest(hits, .All, 500).0.len() == 101
+}
+
+test "endings" {
+    let x = Part.new(40)
+    let names = ["a.pdf", "pdf", ".pdf", "a.", "a.pd", "a.pdf.exe", "a. pdf", "ä.jpg", "a.verylongending"]
+    for i in 0..names.len() { x.add_name(20 + i, ROOT, utf16(names[i])) }
+    let x = Index.join([move x], 40)
+    let yes = [x.is_kind(i, .Documents) for i in 0..names.len()]
+    assert yes == [true, false, true, false, false, false, false, false, false]
+    assert x.is_kind(7, .Pictures)
 }

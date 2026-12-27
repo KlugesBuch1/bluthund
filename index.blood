@@ -17,6 +17,7 @@ pub struct Index {
     kind: Vec<u8>
     size: Vec<u64>
     taken: Vec<u64>
+    changed: Vec<u64>
     /// The file's first entry plus one, or 0.
     first: Vec<u32>
 }
@@ -28,6 +29,8 @@ pub struct Fact {
     pub kind: u8
     pub size: u64
     pub taken: u64
+    /// When it was last written, in tenths of a microsecond since 1601.
+    pub changed: u64
 }
 
 /// What a piece of the file table has in it. Pieces are read at the same time and joined in their order.
@@ -61,6 +64,7 @@ pub fn Index.join(move parts: Vec<Part>, records: u64) -> Index {
         kind: Vec.filled(records, 0)
         size: Vec.filled(records, 0)
         taken: Vec.filled(records, 0)
+        changed: Vec.filled(records, 0)
         first: Vec.filled(records, 0)
     }
     for p in move parts {
@@ -78,6 +82,7 @@ pub fn Index.join(move parts: Vec<Part>, records: u64) -> Index {
             let at = f.record.to_u64()
             x.kind[at] = x.kind[at] | f.kind
             if f.size != 0 { x.size[at] = f.size }
+            if f.changed != 0 { x.changed[at] = f.changed }
             x.taken[at] = x.taken[at].saturating_add(f.taken)
         }
     }
@@ -89,6 +94,7 @@ pub fn Index.entries(x: Index) -> u64 { x.starts.len() }
 pub fn Index.is_folder(x: Index, record: u64) -> bool { x.kind[record] & FOLDER != 0 }
 pub fn Index.file_of(x: Index, entry: u64) -> u64 { x.file[entry].to_u64() }
 pub fn Index.size_of(x: Index, record: u64) -> u64 { x.size[record] }
+pub fn Index.changed_of(x: Index, record: u64) -> u64 { x.changed[record] }
 
 /// The small letter for a capital one.
 // shortcut: only Latin-1, Greek and Cyrillic, whose small letters are as long in UTF-8. Use the volume's $UpCase when others are missed.
@@ -224,3 +230,62 @@ pub fn Index.largest(x: Index, by: Vec<u64>, folders: bool, most: u64) -> Vec<u3
     all
 }
 pub fn Index.entry_of(x: Index, record: u64) -> u64 { x.first[record].to_u64() - 1 }
+
+/// What to look for.
+@derive(Copy, Eq)
+pub enum Kind { All, Documents, Pictures, Videos, Music, Folders }
+
+const DOCUMENTS: str = " pdf doc docx odt rtf txt md tex xls xlsx ods csv ppt pptx odp key pages numbers epub one ggb "
+const PICTURES: str = " jpg jpeg png gif webp bmp tif tiff heic heif svg psd raw cr2 nef arw dng ico "
+const VIDEOS: str = " mp4 mkv avi mov wmv webm flv m4v mpg mpeg ts "
+const MUSIC: str = " mp3 flac wav m4a ogg opus aac wma aiff mid "
+
+pub fn Index.is_kind(x: Index, entry: u64, kind: Kind) -> bool {
+    if kind == .All { return true }
+    if x.is_folder(x.file_of(entry)) { return kind == .Folders }
+    let list = match kind {
+        .Documents => DOCUMENTS
+        .Pictures => PICTURES
+        .Videos => VIDEOS
+        .Music => MUSIC
+        _ => return false
+    }
+    let from = x.starts[entry]
+    let to = if entry + 1 < x.starts.len() { x.starts[entry + 1] - 1 } else { x.small.len() - 1 }
+    let all = x.small.view_of()
+    let dot = to
+    while dot > from && all[dot - 1] != '.' && to - dot < 8 { dot -= 1 }
+    if dot == from || dot == to || all[dot - 1] != '.' { return false }
+    // Each ending in the list has a space on both sides.
+    let ending = std.bytes.Bytes.new()
+    ending.push_byte(' ')
+    ending.push_bytes(all[dot..to])
+    ending.push_byte(' ')
+    std.bytes.find(list, 0, list.len(), ending.view_of()) < list.len()
+}
+
+/// Of `hits`, those of a kind: the `most` that were changed last, newest first, and how many there are in all.
+pub fn Index.newest(x: Index, hits: Vec<u32>, kind: Kind, most: u64) -> (Vec<u32>, u64) {
+    let count: u64 = 0
+    let best: Vec<(u64, u32)> = []
+    // What isn't newer than this can't be among them any more.
+    let floor: u64 = 0
+    for entry in hits {
+        // The first 16 are the file system's own, like $Bitmap.
+        if x.file[entry.to_u64()] < 16 || !x.is_kind(entry.to_u64(), kind) { continue }
+        count += 1
+        let changed = x.changed[x.file[entry.to_u64()].to_u64()]
+        if changed < floor { continue }
+        best.push((changed, entry))
+        if best.len() >= most * 4 {
+            best.sort_by { a, b => b.0.cmp(a.0) }
+            best.truncate(most)
+            floor = best[most - 1].0
+        }
+    }
+    best.sort_by { a, b => b.0.cmp(a.0) }
+    best.truncate(most)
+    let out: Vec<u32> = []
+    for b in best { out.push(b.1) }
+    (out, count)
+}

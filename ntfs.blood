@@ -20,6 +20,7 @@ pub struct Run {
 
 /// `$BadClus`. One of its streams claims to be as large as the volume and takes nothing.
 const BAD_CLUSTERS: u64 = 8
+const TIMES: u32 = 0x10
 const STANDARD_LIST: u32 = 0x20
 const FILE_NAME: u32 = 0x30
 const DATA: u32 = 0x80
@@ -122,7 +123,7 @@ pub fn Part.add_record(mut x: Part, r: [u8], number: u64) {
     let base = u64_at(r, 32) & RECORD_BITS
     let file = if base == 0 { number } else { base }
     if file >= x.records { return }
-    let fact = Fact { record: file.to_u32(), kind: if base == 0 && flags & 2 != 0 { FOLDER } else { 0 }, size: 0, taken: 0 }
+    let fact = Fact { record: file.to_u32(), kind: if base == 0 && flags & 2 != 0 { FOLDER } else { 0 }, size: 0, taken: 0, changed: 0 }
     let at = first_attribute(r)
     while attribute(r, at) is .Some(a) {
         at += a.len
@@ -133,6 +134,8 @@ pub fn Part.add_record(mut x: Part, r: [u8], number: u64) {
             // Type 2 is the short name for DOS, which stands beside a long one.
             if r[from + 65] == 2 || from + 66 + units * 2 > to { continue }
             x.add_name(file, u64_at(r, from) & RECORD_BITS, r[from + 66..from + 66 + units * 2])
+        } else if a.kind == TIMES {
+            if inside(r, a) is .Some((from, to)) && from + 16 <= to { fact.changed = u64_at(r, from + 8) }
         } else if a.kind == DATA && file != BAD_CLUSTERS {
             let named = r[a.at + 9] != 0
             if r[a.at + 8] == 0 {
@@ -145,7 +148,7 @@ pub fn Part.add_record(mut x: Part, r: [u8], number: u64) {
             }
         }
     }
-    if fact.kind != 0 || fact.size != 0 || fact.taken != 0 { x.facts.push(fact) }
+    if fact.kind != 0 || fact.size != 0 || fact.taken != 0 || fact.changed != 0 { x.facts.push(fact) }
 }
 
 // ---- The file table itself
